@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<title>Platform owner sign-in — ARAM-TEK</title>
+<link rel="stylesheet" href="/web/site.css">
+</head>
+<body>
+<main style="max-width:420px">
+  <header class="top"><a class="brand" href="/?lang=en">ARAM-TEK</a><a href="/login" lang="ar">العربية</a></header>
+  <section class="card">
+    <h1>Platform owner sign-in</h1>
+    <form id="form" class="grid" style="grid-template-columns:1fr">
+      <label>Email<input name="email" type="email" required autocomplete="username"></label>
+      <label>Password<input name="password" type="password" required autocomplete="current-password"></label>
+      <label>Authenticator code
+        <input name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required autocomplete="one-time-code">
+      </label>
+      <button class="btn" type="submit">Sign in</button>
+      <p id="msg" class="bad" role="alert"></p>
+    </form>
+  </section>
+</main>
+<script src="/web/login.js"></script>
+</body>
+</html>
