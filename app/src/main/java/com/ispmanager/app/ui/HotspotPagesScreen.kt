@@ -265,7 +265,7 @@ private fun SkinGrid(selectedId: Int, onSelect: (Int) -> Unit) {
 @Composable
 private fun PreviewDialog(skin: HotspotSkin, data: HotspotTemplateData, onDismiss: () -> Unit) {
     val html = remember(skin, data) { buildLoginPage(skin, data) }
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usesPlatformDefaultWidth = false)) {
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Column(Modifier.fillMaxSize()) {
             Row(
                 Modifier.fillMaxWidth().padding(8.dp),

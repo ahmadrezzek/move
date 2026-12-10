@@ -58,7 +58,8 @@ private fun compareRsc(before: String, after: String): List<Change> {
 
 private fun exportChanges(rows: List<Change>, output: OutputStream) {
     val paint = Paint().apply { typeface = Typeface.MONOSPACE; textSize = 9f }
-    PdfDocument().use { document ->
+    val document = PdfDocument()
+    try {
         var number = 1
         fun page() = document.startPage(PdfDocument.PageInfo.Builder(595, 842, number++).create())
         var current = page()
@@ -76,6 +77,8 @@ private fun exportChanges(rows: List<Change>, output: OutputStream) {
         }
         document.finishPage(current)
         document.writeTo(output)
+    } finally {
+        document.close()
     }
 }
 
