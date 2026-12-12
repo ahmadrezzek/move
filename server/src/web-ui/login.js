@@ -1,6 +1,10 @@
-// Platform owner sign-in.
+// Single login page. The server decides the role: owner goes to /owner, client to /dashboard.
 (() => {
-  const english = document.documentElement.lang === 'en';
+  // Messages follow the page language (<html lang>), which the server sets.
+  const TEXT = {
+    ar: { many: 'محاولات كثيرة، حاول لاحقاً.', bad: 'البيانات غير صحيحة.' },
+    en: { many: 'Too many attempts, try again later.', bad: 'The details are not correct.' },
+  }[document.documentElement.lang === 'en' ? 'en' : 'ar'];
   const form = document.getElementById('form');
   const msg = document.getElementById('msg');
   form.addEventListener('submit', async (e) => {
@@ -10,15 +14,15 @@
     const btn = form.querySelector('button[type=submit]');
     btn.disabled = true;
     try {
-      const res = await fetch('/owner/api/login', {
+      const res = await fetch('/web/api/login', {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: f.get('email'), password: f.get('password'), code: f.get('code') || '' }),
       });
-      if (res.status === 429) throw new Error(english ? 'Too many attempts. Try again later.' : 'محاولات كثيرة، حاول لاحقاً.');
-      if (!res.ok) throw new Error(english ? 'Check your sign-in details and authenticator code.' : 'تعذّر تسجيل الدخول. تحقّق من البيانات ورمز المصادقة.');
-      location.assign('/owner');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error === 'too many attempts' ? TEXT.many : TEXT.bad);
+      location.assign(data.role === 'owner' ? '/owner' : '/dashboard');
     } catch (err) {
       msg.textContent = err.message;
       btn.disabled = false;

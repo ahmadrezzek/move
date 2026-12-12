@@ -432,3 +432,35 @@ describe('licence tokens', () => {
     assert.equal(r.status, 401);
   });
 });
+
+describe('self-service account settings', () => {
+  const email = 'self@example.test';
+  const current_password = 'current-1234';
+  let auth;
+  before(async () => {
+    await adminPost({ email, phone: '963993787801', password: current_password });
+    auth = client.auth(await login(email, current_password, 'owner-device'));
+  });
+  test('only the signed-in account can edit its profile, with its password', async () => {
+    const fields = { full_name: 'أحمد', network_name: 'المنار', phone: '+963 993 787 802', current_password, email: 'changed@example.test', disabled: 1 };
+    assert.equal((await client.post('/account/profile', fields)).status, 401);
+    assert.equal((await client.post('/account/profile', { ...fields, current_password: 'no' }, auth)).status, 403);
+    assert.equal((await client.post('/account/profile', { ...fields, phone: '1' }, auth)).status, 400);
+    assert.equal((await client.post('/account/profile', fields, auth)).status, 200);
+    const info = (await client.get('/account', auth)).body;
+    assert.deepEqual([info.email, info.full_name, info.network_name, info.phone], [email,'أحمد','المنار','963993787802']);
+  });
+  test('password change preserves this device and revokes other sessions', async () => {
+    const other = client.auth(await login(email, current_password, 'other'));
+    const change = new_password => client.post('/account/password', { current_password, new_password }, auth);
+    assert.equal((await change('short')).status, 400);
+    assert.equal((await change(current_password)).status, 400);
+    assert.equal((await change('changed-1234')).status, 200);
+    assert.equal((await client.get('/account', other)).status, 401);
+    assert.equal((await client.get('/account', auth)).status, 200);
+    assert.equal(await login(email, current_password), undefined);
+    assert.ok(await login(email, 'changed-1234'));
+    const history = JSON.stringify((await client.get('/account/activity', auth)).body);
+    assert.doesNotMatch(history, /current-1234|changed-1234/);
+  });
+});

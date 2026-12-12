@@ -134,7 +134,7 @@ object SectorCodec {
         id: String, host: String, comment: String,
         interval: String, status: String, since: String
     ): Sector? {
-        val parts = comment.split("|").map { it.trim() }.filter { it.isNotEmpty() }
+        val parts = AppStamp.original(comment).split("|").map { it.trim() }.filter { it.isNotEmpty() }
         val first = parts.firstOrNull() ?: return null
         val num = numRe.matchEntire(first)?.groupValues?.get(1)?.toIntOrNull() ?: return null
 

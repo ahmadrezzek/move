@@ -35,39 +35,42 @@ import com.ispmanager.app.data.tr
 
 /** Hotspot tools. The router is asked first whether it has a hotspot server at all; nothing is changed by looking. */
 @Composable
-fun HotspotScreen(vm: AppViewModel, onBack: () -> Unit) {
+fun HotspotScreen(vm: AppViewModel) {
     val info by vm.hotspotInfo.collectAsStateWithLifecycle()
     val loading by vm.loading.collectAsStateWithLifecycle()
-    var tab by remember { mutableStateOf(0) }
+    var tab by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(0) }
     LaunchedEffect(Unit) { vm.loadHotspot() }
 
     val i = info
     val hasHotspot = i != null && i.servers.isNotEmpty()
-    // Without a hotspot server only the status page and the DHCP guard (which does not need a hotspot) are offered.
-    val tabs = if (hasHotspot) listOf(0, 1, 2, 4, 3) else listOf(0, 3)
-    val labels = tabs.map { when (it) { 0 -> tr("Status"); 1 -> tr("Cards"); 2 -> tr("Skip login"); 4 -> tr("Pages"); else -> tr("DHCP guard") } }
-    val shown = tabs.getOrElse(tab) { 0 }
-
     Column(Modifier.fillMaxSize()) {
-        Bar("Hotspot", onBack = onBack)
+        SectionTabs(listOf("Status", "Cards", "Packages", "Sales", "Skip login", "Pages"), tab) { tab = it }
+        if (tab == 3) {
+            Feature("sales") { SalesScreen(vm, kind = com.ispmanager.app.data.SaleEntry.HOTSPOT) }
+            return@Column
+        }
         if (i == null) {
             Text(if (loading) "Checking the router for a hotspot server..." else "Could not read the hotspot. Check the router connection.", color = Ui.Muted, modifier = Modifier.padding(16.dp))
             OutlinedButton(onClick = { vm.loadHotspot() }, enabled = !loading, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) { Text("Refresh") }
             return@Column
         }
-        SegmentTabs(labels, tab.coerceAtMost(tabs.size - 1), emptyMap()) { tab = it }
-        when (shown) {
+        if (!hasHotspot && tab != 0) {
+            Text("No hotspot found", modifier = Modifier.padding(16.dp), color = Ui.Warn)
+            OutlinedButton(onClick = { tab = 0; vm.loadHotspot() }, modifier = Modifier.padding(horizontal = 16.dp)) { Text("Status") }
+            return@Column
+        }
+        when (tab) {
             0 -> HotspotStatus(vm)
             1 -> CardsTab(vm)
-            2 -> BypassList(vm)
-            4 -> HotspotPagesScreen(vm)
-            else -> DhcpGuardTab(vm)
+            2 -> HotspotStatus(vm, packages = true)
+            4 -> BypassList(vm)
+            5 -> HotspotPagesScreen(vm)
         }
     }
 }
 
 @Composable
-private fun HotspotStatus(vm: AppViewModel) {
+private fun HotspotStatus(vm: AppViewModel, packages: Boolean = false) {
     val info by vm.hotspotInfo.collectAsStateWithLifecycle()
     val loading by vm.loading.collectAsStateWithLifecycle()
     val monitor by vm.monitorInstalled.collectAsStateWithLifecycle()
@@ -85,31 +88,33 @@ private fun HotspotStatus(vm: AppViewModel) {
             item { Text(if (loading) "Loading..." else "Nothing loaded yet.", color = Ui.Muted) }
             return@LazyColumn
         }
-        if (i.servers.isEmpty()) {
+        if (!packages) {
+            if (i.servers.isEmpty()) {
+                item {
+                    SectionCard("No hotspot found") {
+                        Text("This router has no hotspot server. Nothing was changed.", color = Ui.Muted, fontSize = 13.sp)
+                    }
+                }
+            }
             item {
-                SectionCard("No hotspot found") {
-                    Text("This router has no hotspot server. Nothing was changed.", color = Ui.Muted, fontSize = 13.sp)
+                SectionCard("Overview") {
+                    Text(tr("Hotspot users: %s", i.userCount))
+                    Text(tr("Connected now: %s", i.activeCount))
+                    OutlinedButton(onClick = { vm.loadHotspot() }, enabled = !loading, modifier = Modifier.fillMaxWidth()) { Text("Refresh") }
+                }
+            }
+            items(i.servers, key = { "server-" + it.id }) { sv ->
+                SectionCard(sv.name) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(tr("Interface") + ": " + sv.iface, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                        if (sv.disabled) Pill(tr("Disabled"), Color.White, Ui.Warn) else Pill(tr("Active"), Color.White, Ui.Good)
+                    }
+                    if (sv.profile.isNotBlank()) Text(tr("Profile") + ": " + sv.profile, color = Ui.Muted, fontSize = 12.sp)
+                    if (sv.pool.isNotBlank()) Text(tr("Address pool") + ": " + sv.pool, color = Ui.Muted, fontSize = 12.sp)
                 }
             }
         }
-        item {
-            SectionCard("Overview") {
-                Text(tr("Hotspot users: %s", i.userCount))
-                Text(tr("Connected now: %s", i.activeCount))
-                OutlinedButton(onClick = { vm.loadHotspot() }, enabled = !loading, modifier = Modifier.fillMaxWidth()) { Text("Refresh") }
-            }
-        }
-        items(i.servers, key = { "server-" + it.id }) { sv ->
-            SectionCard(sv.name) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(tr("Interface") + ": " + sv.iface, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                    if (sv.disabled) Pill(tr("Disabled"), Color.White, Ui.Warn) else Pill(tr("Active"), Color.White, Ui.Good)
-                }
-                if (sv.profile.isNotBlank()) Text(tr("Profile") + ": " + sv.profile, color = Ui.Muted, fontSize = 12.sp)
-                if (sv.pool.isNotBlank()) Text(tr("Address pool") + ": " + sv.pool, color = Ui.Muted, fontSize = 12.sp)
-            }
-        }
-        if (i.servers.isNotEmpty()) {
+        if (packages && i.servers.isNotEmpty()) {
             item { GroupLabel("Card expiry") }
             item {
                 val missing = i.profiles.count { !it.hasOurScript }
@@ -358,7 +363,7 @@ private fun BindingDialog(initial: Binding?, onSave: (String, String, String) ->
 }
 
 @Composable
-private fun DhcpGuardTab(vm: AppViewModel) {
+internal fun DhcpGuardTab(vm: AppViewModel) {
     val guards by vm.dhcpGuards.collectAsStateWithLifecycle()
     val rogue by vm.rogueNow.collectAsStateWithLifecycle()
     val bridges by vm.bridgeNames.collectAsStateWithLifecycle()

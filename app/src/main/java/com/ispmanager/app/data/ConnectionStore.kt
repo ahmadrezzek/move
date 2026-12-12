@@ -17,8 +17,19 @@ class ConnectionStore(context: Context) {
         EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
     )
 
+    private val scope = java.util.UUID.nameUUIDFromBytes(Session(context).activityScope.toByteArray())
+    private val routersKey = "routers_$scope"
+    private val activeKey = "active_$scope"
+    init {
+        // Adopt the legacy single-account store once without copying its secrets to future logins.
+        if (Session(context).token != null && prefs.contains("routers") && !prefs.contains(routersKey)) {
+            prefs.edit().putString(routersKey, prefs.getString("routers", null))
+                .putString(activeKey, prefs.getString("active", null)).remove("routers").remove("active").commit()
+        }
+    }
+
     fun loadAll(): List<RouterConn> {
-        val text = prefs.getString("routers", null) ?: return emptyList()
+        val text = prefs.getString(routersKey, null) ?: return emptyList()
         return try {
             val arr = JSONArray(text)
             (0 until arr.length()).map {
@@ -54,12 +65,12 @@ class ConnectionStore(context: Context) {
                     .put("fp", it.certFingerprint ?: "")
             )
         }
-        prefs.edit().putString("routers", arr.toString()).apply()
+        prefs.edit().putString(routersKey, arr.toString()).apply()
     }
 
-    fun loadActiveId(): String? = prefs.getString("active", null)
+    fun loadActiveId(): String? = prefs.getString(activeKey, null)
 
     fun saveActiveId(id: String?) {
-        prefs.edit().putString("active", id).apply()
+        prefs.edit().putString(activeKey, id).apply()
     }
 }

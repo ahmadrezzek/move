@@ -44,7 +44,7 @@ import com.ispmanager.app.data.Subscriber
 import com.ispmanager.app.data.payStatus
 import java.time.LocalDate
 
-private enum class Filter(val label: String) {
+enum class Filter(val label: String) {
     All("All"), Online("Online"), Offline("Offline"), Unpaid("Unpaid"), Disabled("Disabled")
 }
 
@@ -55,7 +55,7 @@ fun payColors(kind: PayKind): Pair<Color, Color> = when (kind) {
 }
 
 @Composable
-fun SubscribersScreen(vm: AppViewModel, onOpen: (String) -> Unit, onAdd: () -> Unit) {
+fun SubscribersScreen(vm: AppViewModel, onOpen: (String) -> Unit, onAdd: () -> Unit, initialFilter: Filter = Filter.All) {
     val subs by vm.subscribers.collectAsStateWithLifecycle()
     val loading by vm.loading.collectAsStateWithLifecycle()
     val conn = vm.activeConn()
@@ -63,8 +63,8 @@ fun SubscribersScreen(vm: AppViewModel, onOpen: (String) -> Unit, onAdd: () -> U
     val profiles by vm.profiles.collectAsStateWithLifecycle()
     val sectors by vm.sectors.collectAsStateWithLifecycle()
 
-    var query by remember { mutableStateOf("") }
-    var filter by remember { mutableStateOf(Filter.All) }
+    var query by androidx.compose.runtime.saveable.rememberSaveable(initialFilter) { mutableStateOf("") }
+    var filter by remember(initialFilter) { mutableStateOf(initialFilter) }
     var selecting by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf(setOf<String>()) }
     var dialog by remember { mutableStateOf<String?>(null) }
@@ -100,22 +100,26 @@ fun SubscribersScreen(vm: AppViewModel, onOpen: (String) -> Unit, onAdd: () -> U
 
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
-            Bar(
-                title = if (selecting) tr("%s selected", selected.size) else tr("Clients"),
-                actions = {
-                    if (selecting) {
-                        TextButton(onClick = { selected = subs.filter { matches(it) }.map { it.id }.toSet() }) { Text("All") }
-                    } else {
-                        IconButton(onClick = { vm.refresh() }) {
-                            Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
-                        }
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    if (selecting) tr("%s selected", selected.size) else tr("Showing %s of %s", shown.size, subs.size),
+                    color = Ui.Muted, fontSize = 13.sp, modifier = Modifier.weight(1f)
+                )
+                if (selecting) {
+                    TextButton(onClick = { selected = subs.filter { matches(it) }.map { it.id }.toSet() }) { Text("All") }
+                } else {
+                    IconButton(onClick = { vm.refresh() }) {
+                        Icon(Icons.Filled.Refresh, contentDescription = tr("Refresh"))
                     }
-                    TextButton(onClick = {
-                        selecting = !selecting
-                        selected = emptySet()
-                    }) { Text(if (selecting) "Done" else "Select") }
                 }
-            )
+                TextButton(onClick = {
+                    selecting = !selecting
+                    selected = emptySet()
+                }) { Text(if (selecting) "Done" else "Select") }
+            }
             if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
 
             if (conn == null) {
@@ -190,8 +194,8 @@ fun SubscribersScreen(vm: AppViewModel, onOpen: (String) -> Unit, onAdd: () -> U
             ) {
                 Row(Modifier.padding(8.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
                     TextButton(onClick = { dialog = "speed" }) { Text("Speed") }
-                    TextButton(onClick = { dialog = "pay" }) { Text("Payment") }
-                    TextButton(onClick = { dialog = "sector" }) { Text("Sector") }
+                    if ("billing" in LocalAccess.current.flags) TextButton(onClick = { dialog = "pay" }) { Text("Payment") }
+                    if ("network" in LocalAccess.current.flags) TextButton(onClick = { dialog = "sector" }) { Text("Sector") }
                     TextButton(onClick = { dialog = "status" }) { Text("Status") }
                 }
             }

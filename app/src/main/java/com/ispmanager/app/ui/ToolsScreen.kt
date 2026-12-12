@@ -83,8 +83,9 @@ private fun MenuItem(icon: androidx.compose.ui.graphics.vector.ImageVector, titl
 }
 
 private fun settingsTitle(page: String) = when (page) {
+    "account" -> tr("Account and licence")
     "router" -> tr("Router and network")
-    "services" -> tr("Hotspot and sales")
+    "services" -> tr("Sales reports")
     "billing" -> tr("Subscribers and billing")
     "monitor" -> tr("Monitoring and alerts")
     "backup" -> tr("Backup")
@@ -99,8 +100,9 @@ private fun SettingsHub(onPage: (String) -> Unit, onActivity: () -> Unit, summar
         Text(tr("Your network"), color = Ui.Muted, fontSize = 12.sp)
         Text(summary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
     }
+    MenuItem(Icons.Filled.People, "Account and licence", "Profile, password and licence expiry", { onPage("account") })
     MenuItem(Icons.Filled.Router, "Router and network", "Router connection, network name and phone, WAN port", { onPage("router") })
-    MenuItem(Icons.Filled.Wifi, "Hotspot and sales", "Hotspot cards, packages, sales and sales reports", { onPage("services") })
+    MenuItem(Icons.Filled.BarChart, "Sales reports", "Daily and monthly summaries", { onPage("services") })
     MenuItem(Icons.Filled.People, "Subscribers and billing", "Late subscribers, reminder message, import and export", { onPage("billing") })
     MenuItem(Icons.Filled.Notifications, "Monitoring and alerts", "Background alerts, dish monitoring", { onPage("monitor") })
     MenuItem(Icons.Filled.Backup, "Backup", "Backups on the router, daily automatic backup", { onPage("backup") })
@@ -110,7 +112,7 @@ private fun SettingsHub(onPage: (String) -> Unit, onActivity: () -> Unit, summar
 }
 
 @Composable
-fun SettingsScreen(vm: AppViewModel, onRouter: () -> Unit, onSpeeds: () -> Unit, onHotspot: () -> Unit, onSales: () -> Unit, onActivity: () -> Unit, onApiGuide: () -> Unit, onAddRouter: () -> Unit, onRouters: () -> Unit, onRemoteAccess: () -> Unit) {
+fun SettingsScreen(vm: AppViewModel, onRouter: () -> Unit, onBack: () -> Unit, onActivity: () -> Unit, onApiGuide: () -> Unit, onAddRouter: () -> Unit, onRouters: () -> Unit, onChangeAccess: () -> Unit) {
     val context = LocalContext.current
     val prefs = remember { MonitorPrefs(context) }
     val subs by vm.subscribers.collectAsStateWithLifecycle()
@@ -182,15 +184,17 @@ fun SettingsScreen(vm: AppViewModel, onRouter: () -> Unit, onSpeeds: () -> Unit,
         }
     }
 
-    var page by remember { mutableStateOf<String?>(null) }
+    var page by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
+    val settingsScroll = rememberScrollState()
+    LaunchedEffect(page) { settingsScroll.scrollTo(0) }
     val withDish = subs.count { it.info.dishIp.isNotBlank() }
     val monitored = dishes.size
 
     androidx.activity.compose.BackHandler(enabled = page != null) { page = null }
     Column(Modifier.fillMaxSize()) {
-        Bar(if (page == null) tr("Settings") else settingsTitle(page!!), onBack = if (page != null) ({ page = null }) else null)
+        Bar(if (page == null) tr("Settings") else settingsTitle(page!!), onBack = { if (page != null) page = null else onBack() })
         Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+            Modifier.fillMaxSize().verticalScroll(settingsScroll).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             if (page == null) {
@@ -201,10 +205,11 @@ fun SettingsScreen(vm: AppViewModel, onRouter: () -> Unit, onSpeeds: () -> Unit,
                 val version = try { context.packageManager.getPackageInfo(context.packageName, 0).versionName } catch (e: Exception) { "" }
                 Text("Build " + version, color = Ui.Muted, fontSize = 12.sp, modifier = Modifier.padding(start = 4.dp))
             } else when (page) {
+                "account" -> AccountPanel()
                 "router" -> {
-                    MenuItem(Icons.Filled.Router, "Router connection", "Address, port, username and password. Switch between routers", onRouter)
+                    if (!vm.external) MenuItem(Icons.Filled.Router, "Router connection", "Address, port, username and password. Switch between routers", onRouter)
                     MenuItem(Icons.Filled.VpnKey, "Limited router user", "Create a safer user for this app instead of admin", onApiGuide)
-                    MenuItem(Icons.Filled.Router, "Remote access", "Reach your routers from outside the local network", onRemoteAccess)
+                    MenuItem(Icons.Filled.Router, "Connection mode", "Switch network or run setup", onChangeAccess)
                     MenuItem(Icons.Filled.Router, "My routers", "Routers on your account and whether they are online", onRouters)
                     MenuItem(Icons.Filled.Router, "Add router by serial", "Register a licensed router and get its setup script", onAddRouter)
             SectionCard("Network details") {
@@ -244,10 +249,7 @@ fun SettingsScreen(vm: AppViewModel, onRouter: () -> Unit, onSpeeds: () -> Unit,
 
                 }
                 "services" -> {
-                    MenuItem(Icons.Filled.Wifi, "Hotspot", "Status, cards and their validity, devices that skip the login, unknown DHCP servers", onHotspot)
-                    MenuItem(Icons.Filled.Speed, "Speeds", "PPP profiles: add, edit or remove packages", onSpeeds)
-                    MenuItem(Icons.Filled.BarChart, "Sales", "Daily and monthly sales: hotspot cards and broadband apart", onSales)
-            SectionCard("Sales reports") {
+            if ("sales" in LocalAccess.current.flags) SectionCard("Sales reports") {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("Report at the end of each day and month", fontSize = 15.sp)
@@ -259,7 +261,7 @@ fun SettingsScreen(vm: AppViewModel, onRouter: () -> Unit, onSpeeds: () -> Unit,
 
                 }
                 "billing" -> {
-            SectionCard("Late subscribers") {
+            if ("billing" in LocalAccess.current.flags) SectionCard("Late subscribers") {
                 OutlinedButton(onClick = { pickCutoff = true }, modifier = Modifier.fillMaxWidth()) {
                     Text(tr("Show in the cut-off list after %s days late", cutoff))
                 }
@@ -276,7 +278,7 @@ fun SettingsScreen(vm: AppViewModel, onRouter: () -> Unit, onSpeeds: () -> Unit,
                 }
             }
 
-            SectionCard("Import and export") {
+            if ("broadband" in LocalAccess.current.flags) SectionCard("Import and export") {
                 Button(onClick = { shareText(context, "subscribers.csv", "text/csv", vm.exportCsv(), "Export subscribers") }, modifier = Modifier.fillMaxWidth()) {
                     Text("Export subscribers (CSV)")
                 }
@@ -291,6 +293,17 @@ fun SettingsScreen(vm: AppViewModel, onRouter: () -> Unit, onSpeeds: () -> Unit,
             }
                 }
                 "monitor" -> {
+                    MenuItem(Icons.Filled.Notifications, "Alert tone", "Choose the network alert sound in Android", {
+                        MonitorService.createChannels(context)
+                        val intent = android.content.Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                            .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)
+                            .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, MonitorService.CHANNEL_ALERTS)
+                        try { context.startActivity(intent) }
+                        catch (_: android.content.ActivityNotFoundException) {
+                            context.startActivity(android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName))
+                        }
+                    })
             SectionCard("Background alerts") {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
@@ -326,13 +339,14 @@ fun SettingsScreen(vm: AppViewModel, onRouter: () -> Unit, onSpeeds: () -> Unit,
 
                 }
                 "backup" -> {
+            Feature("backups") { ServerBackups() }
             SectionCard("Router backup") {
                 Button(onClick = { vm.createBackup() }, enabled = !loading, modifier = Modifier.fillMaxWidth()) {
                     Text("Create backup on the router")
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text(if (com.ispmanager.app.data.I18n.current == Lang.AR) "نسخة تلقائية كل أربع ساعات" else "Back up every four hours", fontSize = 15.sp)
+                        Text("Daily automatic backup", fontSize = 15.sp)
                         Text("Needs background alerts on. Keeps the last 7 days.", color = Ui.Muted, fontSize = 12.sp)
                     }
                     Switch(checked = autoBackup, onCheckedChange = { vm.setAutoBackup(it) })
@@ -342,42 +356,9 @@ fun SettingsScreen(vm: AppViewModel, onRouter: () -> Unit, onSpeeds: () -> Unit,
                     color = Ui.Muted,
                     fontSize = 12.sp
                 )
-                DeviceArchives(vm)
-                ArchiveHistory()
-                val arabic = com.ispmanager.app.data.I18n.current == Lang.AR
-                var restore by remember { mutableStateOf<com.ispmanager.app.data.RouterFile?>(null) }
-                restore?.let { file ->
-                    var password by remember(file) { mutableStateOf("") }
-                    AlertDialog(
-                        onDismissRequest = { restore = null },
-                        title = { Text(if (arabic) "استعادة نسخة الراوتر" else "Restore router backup") },
-                        text = {
-                            Column {
-                                Text(file.name)
-                                Text(if (arabic) "ستُستبدل الإعدادات وقد يُعاد تشغيل الراوتر وينقطع الاتصال." else
-                                    "This replaces the configuration and may restart the router and disconnect you.")
-                                OutlinedTextField(value = password, onValueChange = { password = it },
-                                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
-                                    label = { Text(if (arabic) "كلمة مرور النسخة" else "Backup password") })
-                            }
-                        },
-                        confirmButton = {
-                            TextButton(onClick = { restore = null; vm.restoreBackup(file, password) }) {
-                                Text(if (arabic) "استعادة" else "Restore")
-                            }
-                        },
-                        dismissButton = { TextButton(onClick = { restore = null }) { Text("Cancel") } }
-                    )
-                }
-                backups.forEach {
+                backups.take(6).forEach {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        val file = it
-                        Text(file.name, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                        if (file.name.endsWith(".backup")) {
-                            TextButton(enabled = !loading, onClick = { restore = file }) {
-                                Text(if (arabic) "استعادة" else "Restore")
-                            }
-                        }
+                        Text(it.name, fontSize = 13.sp, modifier = Modifier.weight(1f))
                         Text("${it.sizeBytes / 1024} KB", color = Ui.Muted, fontSize = 12.sp)
                     }
                 }

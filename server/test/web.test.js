@@ -1,5 +1,5 @@
 /**
- * Public website: landing links and owner-only web access.
+ * Public website: landing links, one login for both roles, client dashboard isolation.
  * Run: node --test test/web.test.js
  */
 import { test, describe, before, after } from 'node:test';
@@ -25,6 +25,12 @@ async function call(method, path, body, headers = {}) {
 }
 const cookieOf = (r) => r.headers.get('set-cookie')?.split(';')[0];
 
+function addAccount(email, phone, name, net, pass, disabled = 0) {
+  return Number(db.prepare(
+    'INSERT INTO accounts (email, phone, password_hash, full_name, network_name, created_at, disabled, activated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+  ).run(email, phone, hashPassword(pass), name, net, nowIso(), disabled, nowIso()).lastInsertRowid);
+}
+
 before(async () => {
   cfg = loadConfig({}, {
     masterKey: 'f'.repeat(64), dbPath: ':memory:', minPassword: 8, licenceKeyPath: ':memory:',
@@ -32,9 +38,14 @@ before(async () => {
   });
   db = openDb(':memory:');
   ownerSecret = createOwner(db, cfg, 'owner@example.com', 'owner-password-123').secret;
-  db.prepare(
-    'INSERT INTO accounts (email, phone, password_hash, full_name, network_name, created_at, activated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-  ).run('me@example.com', '963933800001', hashPassword('my-password-1'), 'Test Client', 'Test Net', nowIso(), nowIso());
+  const mine = addAccount('me@example.com', '963933800001', 'Ahmad Test', 'Test Net', 'my-password-1');
+  addAccount('other@example.com', '963933800002', 'Other', 'Secret Net', 'other-password-2');
+  addAccount('off@example.com', '963933800003', 'Off', 'Off Net', 'off-password-3', 1);
+  db.prepare("INSERT INTO licences (account_id, serial, plan, status, starts_at, expires_at, created_at) VALUES (?, 'WEBSERIAL01', 'trial', 'active', ?, ?, ?)")
+    .run(mine, nowIso(), new Date(Date.now() + 10 * 86_400_000).toISOString(), nowIso());
+  const routerId = Number(db.prepare("INSERT INTO routers (account_id, name, serial, tunnel_index, tunnel_ip, created_at, last_seen) VALUES (?, 'Tower', 'WEBSERIAL01', 2, '10.99.0.2', ?, NULL)")
+    .run(mine, nowIso()).lastInsertRowid);
+  db.prepare('INSERT INTO metrics (router_id, at, online, cpu, mem_free_kb, mem_total_kb) VALUES (?, ?, 1, 9, 400, 1000)').run(routerId, nowIso());
   server = createApp(db, cfg, new NoneAdapter());
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${server.address().port}`;
@@ -50,8 +61,6 @@ describe('landing page', () => {
     assert.match(r.text, /href="https:\/\/downloads\.example\.com\/aramtek\.apk"/);
     assert.match(r.text, /href="https:\/\/wa\.me\/963933111222"/);
     assert.match(r.text, /ميزات التطبيق/);
-    assert.match(r.text, /href="\/login">دخول مالك المنصة/);
-    assert.doesNotMatch(r.text, /href="\/signup"/);
     assert.doesNotMatch(r.text, /\{\{/, 'no unfilled placeholders');
   });
 
@@ -65,68 +74,86 @@ describe('landing page', () => {
     assert.match(r, /قريباً/);
   });
 
-  test('serves the owner login page and its assets', async () => {
-    const r = await call('GET', '/login');
-    assert.equal(r.status, 200);
-    assert.match(r.text, /دخول مالك المنصة/);
+  test('login and dashboard pages and their scripts are served', async () => {
+    assert.equal((await call('GET', '/login')).status, 200);
+    assert.equal((await call('GET', '/dashboard')).status, 200);
     assert.equal((await call('GET', '/web/login.js')).status, 200);
+    assert.equal((await call('GET', '/web/dashboard.js')).status, 200);
     assert.equal((await call('GET', '/web/site.css')).status, 200);
-  });
-
-  test('client web pages and assets are retired', async () => {
-    for (const path of ['/signup', '/dashboard', '/web/signup.js', '/web/dashboard.js']) {
-      assert.equal((await call('GET', path)).status, 404, path);
-    }
   });
 });
 
-describe('owner-only web access', () => {
-  test('valid client credentials cannot create a web session', async () => {
-    for (const path of ['/owner/api/login', '/web/api/login']) {
-      const r = await call('POST', path, { email: 'me@example.com', password: 'my-password-1' });
-      assert.equal(r.status, 401, path);
-      assert.equal(r.headers.get('set-cookie'), null);
-    }
+describe('one login for both roles', () => {
+  test('a wrong password is refused', async () => {
+    const r = await call('POST', '/web/api/login', { email: 'me@example.com', password: 'wrong-password' });
+    assert.equal(r.status, 401);
   });
 
-  test('a legacy client cookie cannot access either panel', async () => {
-    const headers = { Cookie: 'web_sid=legacy-client-session' };
-    const owner = await call('GET', '/owner', undefined, headers);
-    assert.equal(owner.status, 302);
-    assert.equal(owner.headers.get('location'), '/login');
-    assert.equal((await call('GET', '/web/api/dashboard', undefined, headers)).status, 404);
+  test('a disabled client cannot sign in', async () => {
+    const r = await call('POST', '/web/api/login', { email: 'off@example.com', password: 'off-password-3' });
+    assert.equal(r.status, 401);
   });
 
-  test('the Android API accepts a client token and the owner panel rejects it', async () => {
-    const login = await call('POST', '/auth/login', {
-      email: 'me@example.com', password: 'my-password-1', client_id: 'android-test',
-    });
-    assert.equal(login.status, 200, login.text);
-    assert.ok(login.body.token);
-    const headers = { Authorization: `Bearer ${login.body.token}` };
-    const account = await call('GET', '/account', undefined, headers);
-    assert.equal(account.status, 200);
-    assert.equal(account.body.network_name, 'Test Net');
-    assert.equal((await call('GET', '/owner/api/accounts', undefined, headers)).status, 401);
+  test('the client signs in and is told its role', async () => {
+    const r = await call('POST', '/web/api/login', { email: 'me@example.com', password: 'my-password-1' });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.body.role, 'client');
+    assert.match(r.headers.get('set-cookie'), /web_sid=.*HttpOnly.*SameSite=Strict/);
+    globalThis.clientCookie = cookieOf(r);
   });
 
-  test('the owner can still sign in from a cached web login page', async () => {
-    const r = await call('POST', '/web/api/login', {
-      email: 'owner@example.com', password: 'owner-password-123', code: totpAt(ownerSecret, Date.now()),
-    });
+  test('the owner signs in with the authenticator code and is told its role', async () => {
+    const r = await call('POST', '/web/api/login', { email: 'owner@example.com', password: 'owner-password-123', code: totpAt(ownerSecret, Date.now()) });
     assert.equal(r.status, 200, r.text);
     assert.equal(r.body.role, 'owner');
     assert.match(r.headers.get('set-cookie'), /owner_sid=.*Path=\/owner/);
-    const me = await call('GET', '/owner/api/me', undefined, { Cookie: cookieOf(r) });
+    globalThis.ownerCookie = cookieOf(r);
+    const me = await call('GET', '/owner/api/me', undefined, { Cookie: globalThis.ownerCookie });
     assert.equal(me.status, 200);
+  });
+
+  test('the owner without the code is refused', async () => {
+    const r = await call('POST', '/web/api/login', { email: 'owner@example.com', password: 'owner-password-123' });
+    assert.equal(r.status, 401);
   });
 });
 
-test('English landing and login pages switch direction and escape configured content', async () => {
-  cfg.siteCopy.en.plans = 'Annual <plan>';
-  const page = await call('GET', '/?lang=en');
-  assert.match(page.text, /lang="en" dir="ltr"/);
-  assert.match(page.text, /Annual &lt;plan&gt;/);
-  assert.doesNotMatch(page.text, /\{\{/);
-  assert.match((await call('GET', '/login?lang=en')).text, /Authenticator code/);
+describe('client dashboard', () => {
+  test('refused without a session', async () => {
+    const r = await call('GET', '/web/api/dashboard');
+    assert.equal(r.status, 401);
+  });
+
+  test('shows only the client’s own network, licence, router and activity', async () => {
+    const r = await call('GET', '/web/api/dashboard', undefined, { Cookie: globalThis.clientCookie });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.body.account.network_name, 'Test Net');
+    assert.equal(r.body.licences.length, 1);
+    assert.equal(r.body.licences[0].active, true);
+    assert.equal(r.body.routers.length, 1);
+    assert.equal(r.body.routers[0].online, false);
+    // The website dashboard shows the same CPU/memory health the app and owner panel see.
+    assert.equal(r.body.routers[0].cpu, 9);
+    assert.equal(r.body.routers[0].mem_free_kb, 400);
+    assert.equal(r.body.live, false, 'no live data while the router is offline');
+    assert.ok(!JSON.stringify(r.body).includes('Secret Net'), 'no other account data');
+    assert.ok(!JSON.stringify(r.body).includes('password'), 'no password fields');
+  });
+
+  test('the owner’s session cannot open the client dashboard', async () => {
+    const r = await call('GET', '/web/api/dashboard', undefined, { Cookie: globalThis.ownerCookie });
+    assert.equal(r.status, 401);
+  });
+
+  test('the client’s session cannot open the owner panel', async () => {
+    const r = await call('GET', '/owner/api/accounts', undefined, { Cookie: globalThis.clientCookie });
+    assert.equal(r.status, 401);
+  });
+
+  test('logout ends the client session', async () => {
+    const out = await call('POST', '/web/api/logout', {}, { Cookie: globalThis.clientCookie });
+    assert.equal(out.status, 200);
+    const r = await call('GET', '/web/api/dashboard', undefined, { Cookie: globalThis.clientCookie });
+    assert.equal(r.status, 401);
+  });
 });

@@ -23,9 +23,6 @@ import com.ispmanager.app.data.eventTitle
 import com.ispmanager.app.data.tr
 import com.ispmanager.app.data.ConnectionStore
 import com.ispmanager.app.data.EventLog
-import com.ispmanager.app.data.RouterArchive
-import com.ispmanager.app.data.Session
-import com.ispmanager.app.data.ServerApi
 import com.ispmanager.app.data.Monitor
 import com.ispmanager.app.data.MonitorPrefs
 import com.ispmanager.app.data.RouterApi
@@ -85,29 +82,10 @@ class MonitorService : Service() {
         var unreachableSent = false
         val usage = UsageStore(this)
         var prevCounters: Map<String, Pair<Long, Long>>? = null
+        val appPreferences = AppPrefs(this)
         var lastSectorRead = 0L
 
-        var lastSync = 0L
         while (scope.isActive) {
-            if (System.currentTimeMillis() - lastSync >= 60000L) {
-                lastSync = System.currentTimeMillis()
-                try {
-                    val session = Session(this)
-                    val token = session.token
-                    if (token != null) {
-                        if (ServerApi.deleted(token)) {
-                            session.wipeDeletedAccount(token)
-                            return
-                        }
-                        RouterArchive.sync(session)
-                        val batch = org.json.JSONArray()
-                        log.all().take(100).forEach { event ->
-                            batch.put(org.json.JSONObject().put("time", event.time).put("kind", event.kind))
-                        }
-                        if (batch.length() > 0) ServerApi.sendEvents(token, batch)
-                    }
-                } catch (_: Exception) { /* Retry after connectivity returns. */ }
-            }
             val conn = try {
                 val store = ConnectionStore(this)
                 store.loadAll().firstOrNull { it.id == store.loadActiveId() }
@@ -132,7 +110,7 @@ class MonitorService : Service() {
                     val total = snap.subs.size
                     WidgetState(this).save(snap.activeNames.distinct().size, total, snap.sectors.count { it.isDown })
                     StatusWidget.refresh(this)
-                    prevCounters = sampleUsage(api, usage, prevCounters)
+                    prevCounters = sampleUsage(api, usage, prevCounters, com.ispmanager.app.data.Session(this).activityScope + "/" + conn.id)
                     maybeBackup(api)
                     maybeSalesReports(api)
                     if (System.currentTimeMillis() - lastSectorRead > 120_000L && !readingSectors) {
@@ -149,9 +127,13 @@ class MonitorService : Service() {
                     failures = 0
                     unreachableSent = false
                     val down = snap.sectors.count { it.isDown }
-                    updateOngoing(
-                        if (down > 0) tr("%s sector(s) down", down) else tr("All good · %s sectors up", snap.sectors.size)
-                    )
+                    val status = if (down > 0) tr("%s sector(s) down", down) else tr("All good · %s sectors up", snap.sectors.size)
+                    val traffic = try {
+                        val port = appPreferences.wanPort.takeIf { it.isNotBlank() } ?: api.defaultRouteInterface()
+                        port?.let { api.trafficNow(listOf(it))[it] }
+                    } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                    catch (_: Exception) { null }
+                    updateOngoing(status, traffic)
                 } catch (e: Exception) {
                     failures++
                     updateOngoing(tr("Cannot reach the router"))
@@ -185,10 +167,11 @@ class MonitorService : Service() {
 
     /** Adds the bytes each subscriber moved since the previous check to today's usage. */
     private suspend fun sampleUsage(
-        api: RouterApi, usage: UsageStore, before: Map<String, Pair<Long, Long>>?
+        api: RouterApi, usage: UsageStore, before: Map<String, Pair<Long, Long>>?, key: String
     ): Map<String, Pair<Long, Long>>? {
         return try {
             val now = api.pppCounters()
+            com.ispmanager.app.data.RecentTraffic.record(key, android.os.SystemClock.elapsedRealtime(), now)
             if (before != null) {
                 val deltas = mutableMapOf<String, Pair<Long, Long>>()
                 for ((u, c) in now) {
@@ -211,6 +194,8 @@ class MonitorService : Service() {
      * broadband payments apart. A report missed because the phone was off is sent at the next check.
      */
     private suspend fun maybeSalesReports(api: RouterApi) {
+        val permissions = runCatching { com.ispmanager.app.ui.cachedAccess(com.ispmanager.app.data.Session(this)) }.getOrNull()
+        if (permissions == null || "sales" !in permissions.flags) return
         val prefs = AppPrefs(this)
         if (!prefs.salesReports) return
         val now = LocalDateTime.now()
@@ -252,50 +237,80 @@ class MonitorService : Service() {
             .setContentText(text.replace("\n", " · "))
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setAutoCancel(true)
-            .setContentIntent(contentIntent())
+            .setContentIntent(contentIntent("sales"))
             .build()
         try { getSystemService(NotificationManager::class.java).notify(id, n) } catch (ex: SecurityException) { /* notifications denied */ }
     }
 
-    /** Keep seven days of four-hour backup pairs. */
+    /** Once a day, when the user turned it on: save a backup on the router and keep the last 7. */
     private suspend fun maybeBackup(api: RouterApi) {
         val prefs = AppPrefs(this)
         if (!prefs.autoBackup) return
-        if (System.currentTimeMillis() - prefs.lastBackup < 4 * 3600_000L) return
+        if (System.currentTimeMillis() - prefs.lastBackup < 23 * 3600_000L) return
         try {
-            RouterArchive.capture(this, api, "scheduled")
+            api.createBackup("isp-auto-" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmm")))
             prefs.lastBackup = System.currentTimeMillis()
             val autos = api.listBackupFiles().filter { it.name.startsWith("isp-auto-") }
                 .sortedByDescending { it.name }
-            // Each backup is two files (.backup and .rsc), so 84 files = 7 days.
-            autos.drop(84).forEach { try { api.deleteFile(it.id) } catch (e: Exception) { /* keep going */ } }
+            // Each backup is two files (.backup and .rsc), so 14 files = 7 days.
+            autos.drop(14).forEach { try { api.deleteFile(it.id) } catch (e: Exception) { /* keep going */ } }
         } catch (e: Exception) {
             // Try again at the next check.
         }
     }
 
-    private fun contentIntent(): PendingIntent = PendingIntent.getActivity(
-        this, 0, Intent(this, MainActivity::class.java),
+    private fun contentIntent(destination: String = "alerts"): PendingIntent = PendingIntent.getActivity(
+        this, if (destination == "sales") 2 else 1, Intent(this, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            .putExtra("destination", destination),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
 
-    private fun ongoing(text: String): Notification =
-        NotificationCompat.Builder(this, CHANNEL_MONITOR)
-            .setSmallIcon(R.drawable.ic_notify)
-            .setContentTitle(getString(R.string.app_name))
+    // Rounded WAN download in Mbps. Android decides how much room the status icon gets.
+    private fun rateIcon(rx: Long): android.graphics.drawable.Icon {
+        val bitmap = android.graphics.Bitmap.createBitmap(96, 96, android.graphics.Bitmap.Config.ARGB_8888)
+        val label = when {
+            rx >= 1_000_000_000 -> "1G+"
+            rx in 1..999_999 -> "<1"
+            else -> (rx / 1_000_000).toString()
+        }
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.WHITE
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            textAlign = android.graphics.Paint.Align.CENTER
+            textSize = 88f
+            textSize *= minOf(1f, 94f / measureText(label))
+        }
+        android.graphics.Canvas(bitmap).drawText(label, 48f, 48f - (paint.ascent() + paint.descent()) / 2f, paint)
+        return android.graphics.drawable.Icon.createWithBitmap(bitmap)
+    }
+
+    private fun ongoing(text: String, rates: Pair<Long, Long>? = null): Notification =
+        Notification.Builder(this, CHANNEL_MONITOR)
+            .apply {
+                if (rates == null) {
+                    setSmallIcon(R.drawable.ic_notify)
+                    setContentTitle("ISP Manager")
+                } else {
+                    setSmallIcon(rateIcon(rates.first))
+                    setContentTitle("WAN ↓ " + com.ispmanager.app.data.formatBps(rates.first) +
+                        "  ↑ " + com.ispmanager.app.data.formatBps(rates.second))
+                }
+            }
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(contentIntent())
             .build()
 
-    private fun updateOngoing(text: String) {
-        getSystemService(NotificationManager::class.java).notify(ONGOING_ID, ongoing(text))
+    private fun updateOngoing(text: String, rates: Pair<Long, Long>? = null) {
+        getSystemService(NotificationManager::class.java).notify(ONGOING_ID, ongoing(text, rates))
     }
 
     private fun notifyEvent(e: AlertEvent) {
         val n = NotificationCompat.Builder(this, CHANNEL_ALERTS)
             .setSmallIcon(R.drawable.ic_notify)
+            .setColor(android.graphics.Color.parseColor(com.ispmanager.app.data.alertLevel(e.kind).accent))
             .setContentTitle(eventTitle(e))
             .setContentText(eventDetail(e))
             .setStyle(NotificationCompat.BigTextStyle().bigText(eventDetail(e)))

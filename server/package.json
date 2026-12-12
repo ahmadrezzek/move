@@ -4,9 +4,7 @@
   "private": true,
   "description": "Proxy server for the ISP manager app: accounts, licences, routers over WireGuard.",
   "type": "module",
-  "engines": {
-    "node": ">=22.13"
-  },
+  "engines": { "node": ">=22.13" },
   "scripts": {
     "start": "node src/index.js",
     "test": "node --test"

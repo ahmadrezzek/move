@@ -44,13 +44,12 @@ fun SpeedsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
 
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
-            Bar("Speeds", onBack = onBack)
+            if (onBack != null) Bar("Speeds", onBack = onBack)
             LazyColumn(
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 88.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                item { FreeAllCard(vm) }
                 items(profiles, key = { it.id }) { p ->
                     val users = subs.count { it.profile == p.name }
                     Surface(

@@ -140,10 +140,6 @@ private fun DraftForm(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        if (!exists) CertificateSetup(build()) { pin ->
-            fingerprint = pin
-            https = true
-        }
         SectionCard {
             OutlinedTextField(name, { name = it }, label = { Text("Name (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(

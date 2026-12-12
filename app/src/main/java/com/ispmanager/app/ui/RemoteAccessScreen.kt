@@ -1,27 +1,5 @@
 package com.ispmanager.app.ui
 
-import com.ispmanager.app.MainActivity
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.dp
 import com.ispmanager.app.data.ServerApi
 import com.ispmanager.app.data.ServerException
 import com.ispmanager.app.data.Session
@@ -32,8 +10,12 @@ import com.wireguard.config.Config
 import com.wireguard.config.InetNetwork
 import com.wireguard.config.Interface
 import com.wireguard.config.Peer
+import com.wireguard.crypto.KeyPair
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.NonCancellable
+import com.ispmanager.app.data.RouterApi
+import com.ispmanager.app.data.RouterConn
+import com.ispmanager.app.data.identity
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
@@ -52,93 +34,53 @@ private fun buildConfig(privateKey: String, info: JSONObject): Config {
     val peer = Peer.Builder()
         .parsePublicKey(info.getString("server_public_key"))
         .parseEndpoint("${info.getString("endpoint")}:${info.getInt("endpoint_port")}")
-        .apply {
-            val routes = info.optJSONArray("routes")
-            if (routes == null) addAllowedIp(InetNetwork.parse(info.getString("allowed_ips")))
-            else for (index in 0 until routes.length()) addAllowedIp(InetNetwork.parse(routes.getString(index)))
-        }
+        .addAllowedIp(InetNetwork.parse(info.getString("allowed_ips")))
         .setPersistentKeepalive(25)
         .build()
     return Config.Builder().setInterface(iface).addPeer(peer).build()
 }
 
-@Composable
-fun RemoteAccessScreen(onBack: () -> Unit) {
-    val context = LocalContext.current
-    val session = remember { Session(context) }
-    val scope = rememberCoroutineScope()
-    var busy by remember { mutableStateOf(false) }
-    var connected by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf<String?>(null) }
-    val backend = remember { GoBackend(context.applicationContext) }
+internal object PhoneAccess {
+    private var backend: GoBackend? = null
+    private fun backend(context: android.content.Context) = backend ?: GoBackend(context.applicationContext).also { backend = it }
 
-    fun connect() {
-        scope.launch {
-            busy = true
-            status = null
-            try {
-                withContext(Dispatchers.IO) {
-                    val token = session.token ?: throw ServerException("Sign in again")
-                    val info = ServerApi.registerVpn(token)
-                    check(session.token == token)
-                    val priv = info.getString("private_key")
-                    info.remove("private_key")
-                    session.vpnPrivateKey = priv
-                    session.vpnInfo = info.toString()
-                    backend.setState(PhoneTunnel, Tunnel.State.UP, buildConfig(priv, info))
-                }
-                connected = true
-            } catch (e: ServerException) {
-                status = tr(e.message ?: "Could not reach the server")
-            } catch (e: Exception) {
-                status = tr("Could not start the connection")
-            } finally {
-                busy = false
+    suspend fun stop(context: android.content.Context) = withContext(Dispatchers.IO) {
+        val engine = backend(context)
+        if (engine.getState(PhoneTunnel) != Tunnel.State.DOWN) engine.setState(PhoneTunnel, Tunnel.State.DOWN, null)
+    }
+
+    suspend fun enter(context: android.content.Context, session: Session, local: RouterConn, outside: Boolean): RouterConn {
+        val binding = session.binding?.let { JSONObject(it) }
+        val serial = binding?.optString("serial")
+        val pinned = local.useHttps && !local.certFingerprint.isNullOrEmpty()
+        stop(context)
+        if (!outside) {
+            val api = RouterApi(local)
+            if (binding?.optString("local") == local.id) check(api.identity().first == serial) { "Router identity mismatch" }
+            else api.systemSummary()
+            return local
+        }
+        check(pinned) { "Set up pinned HTTPS first" }
+        try {
+            return withContext(Dispatchers.IO) {
+                val token = session.token ?: throw ServerException("Sign in again")
+                val row = ServerApi.routers(token).optJSONObject(0) ?: throw ServerException("Run setup first")
+                check(!row.isNull("enrolled_at") && binding?.optString("local") == local.id &&
+                    row.getString("serial") == serial && row.getInt("id") == binding.optInt("router")) { "Run setup first" }
+                val ip = row.getString("tunnel_ip")
+                val pair = session.vpnPrivateKey?.let { KeyPair(com.wireguard.crypto.Key.fromBase64(it)) } ?: KeyPair()
+                val info = ServerApi.registerVpn(token, pair.publicKey.toBase64())
+                session.vpnPrivateKey = pair.privateKey.toBase64()
+                info.put("allowed_ips", "$ip/32")
+                val config = buildConfig(pair.privateKey.toBase64(), info)
+                backend(context).setState(PhoneTunnel, Tunnel.State.UP, config)
+                val remote = local.copy(host = ip)
+                check(RouterApi(remote).identity().first == serial) { "Router identity mismatch" }
+                remote
             }
+        } catch (e: Exception) {
+            withContext(NonCancellable) { runCatching { stop(context) } }
+            throw e
         }
-    }
-
-    // A plain startActivityForResult via MainActivity, like file picking: the androidx
-    // ActivityResultContracts launcher crashes in this activity (see MainActivity.requestVpnPermission).
-    fun start() {
-        (context as? MainActivity)?.requestVpnPermission { granted ->
-            if (granted) connect() else status = tr("Permission to use the VPN was not granted")
-        } ?: connect()
-    }
-
-    fun stop() {
-        scope.launch {
-            busy = true
-            try {
-                withContext(Dispatchers.IO) { backend.setState(PhoneTunnel, Tunnel.State.DOWN, null) }
-                connected = false
-                withContext(Dispatchers.IO) {
-                    session.vpnPrivateKey = null
-                    session.vpnInfo = null
-                    session.token?.let { ServerApi.disconnectVpn(it) }
-                }
-            } catch (e: Exception) {
-                status = tr("Could not stop the connection")
-            } finally {
-                busy = false
-            }
-        }
-    }
-
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Text(tr("Remote access"), style = MaterialTheme.typography.titleLarge)
-        Text(tr("Connect this phone to your network from outside. Only traffic to the router network goes through the tunnel; the rest of the internet is unaffected."))
-        status?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        Text(if (connected) tr("Connected") else tr("Not connected"), style = MaterialTheme.typography.titleMedium)
-        if (busy) CircularProgressIndicator()
-        if (connected) {
-            OutlinedButton(onClick = { stop() }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text(tr("Disconnect")) }
-        } else {
-            Button(onClick = { start() }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text(tr("Connect")) }
-        }
-        OutlinedButton(onClick = onBack, modifier = Modifier.fillMaxWidth()) { Text(tr("Back")) }
     }
 }

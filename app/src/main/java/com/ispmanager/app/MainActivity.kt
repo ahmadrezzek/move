@@ -76,8 +76,16 @@ class MainActivity : FragmentActivity() {
         super.onActivityResult(requestCode, resultCode, data)
     }
 
+    private var destination by mutableStateOf<String?>(null)
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        destination = intent.getStringExtra("destination")
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) destination = intent.getStringExtra("destination")
         val crashFile = File(filesDir, "last-crash.txt")
         val previous = try { if (crashFile.exists()) crashFile.readText() else null } catch (e: Exception) { null }
         val old = Thread.getDefaultUncaughtExceptionHandler()
@@ -92,7 +100,7 @@ class MainActivity : FragmentActivity() {
         enableEdgeToEdge()
         setContent {
             var shown by remember { mutableStateOf(previous) }
-            AccountGate { AppRoot() }
+            AccountGate { AppRoot(destination = destination, onConsumed = { destination = null }) }
             shown?.let { text ->
                 AlertDialog(
                     onDismissRequest = { crashFile.delete(); shown = null },

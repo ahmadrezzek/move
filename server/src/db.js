@@ -1,16 +1,9 @@
+import { initPlans } from './plans.js';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 const SCHEMA = `
-CREATE TABLE IF NOT EXISTS releases (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL, code INTEGER NOT NULL UNIQUE, notes TEXT NOT NULL,
-  created TEXT NOT NULL, size INTEGER NOT NULL, digest TEXT NOT NULL,
-  file TEXT NOT NULL UNIQUE, downloads INTEGER NOT NULL DEFAULT 0,
-  active INTEGER NOT NULL DEFAULT 0
-);
-CREATE UNIQUE INDEX IF NOT EXISTS one_current_release ON releases(active) WHERE active=1;
 CREATE TABLE IF NOT EXISTS accounts (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   email TEXT NOT NULL UNIQUE,
@@ -70,23 +63,10 @@ CREATE TABLE IF NOT EXISTS routers (
   latency_ms INTEGER,
   created_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS deleted_devices (
-  token_hash TEXT PRIMARY KEY, deleted_at TEXT NOT NULL
-);
--- Retire obsolete delivery tokens when upgrading older installations.
-DROP TABLE IF EXISTS push_devices;
-CREATE TABLE IF NOT EXISTS device_files (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  router_id INTEGER NOT NULL REFERENCES routers(id) ON DELETE CASCADE,
-  serial TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, source TEXT NOT NULL,
-  created TEXT NOT NULL, digest TEXT NOT NULL, size INTEGER NOT NULL, payload TEXT NOT NULL,
-  UNIQUE(router_id,digest,name,source,kind)
-);
-CREATE TABLE IF NOT EXISTS snapshots (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  router_id INTEGER NOT NULL REFERENCES routers(id) ON DELETE CASCADE,
-  name TEXT NOT NULL, created TEXT NOT NULL, reason TEXT NOT NULL,
-  digest TEXT NOT NULL, payload TEXT NOT NULL, UNIQUE(router_id,name,digest)
+CREATE TABLE IF NOT EXISTS setup_pending (
+  router_id INTEGER PRIMARY KEY REFERENCES routers(id) ON DELETE CASCADE,
+  attempt TEXT NOT NULL, public_key TEXT NOT NULL UNIQUE,
+  api_user TEXT NOT NULL, api_password_enc TEXT NOT NULL, port INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS owners (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -102,6 +82,13 @@ CREATE TABLE IF NOT EXISTS owner_sessions (
   created_at TEXT NOT NULL,
   expires_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS web_sessions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  token_hash TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS metrics (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   router_id INTEGER NOT NULL REFERENCES routers(id) ON DELETE CASCADE,
@@ -112,6 +99,21 @@ CREATE TABLE IF NOT EXISTS metrics (
   error TEXT
 );
 CREATE INDEX IF NOT EXISTS metrics_router_at ON metrics(router_id, at);
+-- A one-way receipt for the final heartbeat. No account, router ID or credential is retained.
+CREATE TABLE IF NOT EXISTS cleanup_receipts (
+  digest TEXT PRIMARY KEY,
+  expires_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS backup_requests (
+  router_id INTEGER PRIMARY KEY REFERENCES routers(id) ON DELETE CASCADE,
+  action TEXT NOT NULL,
+  requested_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS app_events (
+  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  event_id TEXT NOT NULL,
+  PRIMARY KEY(account_id,event_id)
+);
 CREATE TABLE IF NOT EXISTS audit (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   at TEXT NOT NULL,
@@ -120,8 +122,39 @@ CREATE TABLE IF NOT EXISTS audit (
   action TEXT NOT NULL,
   detail TEXT
 );
-CREATE UNIQUE INDEX IF NOT EXISTS monitor_event ON audit(account_id,at,action,detail)
-  WHERE action LIKE 'monitor.%';
+-- Router backups uploaded by the routers. The content lives in <ROUTER_BACKUP_DIR>/<router_id>/<id>.enc
+-- (gzip, then AES-256-GCM). kind: 'rsc' (text export) or 'backup' (binary). reason: why it was stored:
+-- first | config_change | scheduled | manual. summary: JSON counts of what changed against the previous export.
+CREATE TABLE IF NOT EXISTS router_backups (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  router_id INTEGER NOT NULL REFERENCES routers(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  summary TEXT,
+  full_hash TEXT NOT NULL,
+  config_hash TEXT,
+  size INTEGER NOT NULL,
+  stored_size INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS router_backups_router ON router_backups(router_id, kind, id);
+-- Android app builds uploaded by the owner. The file is stored as <sha256>.apk in the APK directory.
+-- At most one row is 'active' (the one /download/app.apk serves); older ones stay 'archived' for rollback.
+CREATE TABLE IF NOT EXISTS app_releases (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  version_name TEXT NOT NULL,
+  version_code INTEGER NOT NULL UNIQUE,
+  notes TEXT NOT NULL DEFAULT '',
+  sha256 TEXT NOT NULL UNIQUE,
+  size INTEGER NOT NULL,
+  signature TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'archived',
+  downloads INTEGER NOT NULL DEFAULT 0,
+  uploaded_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  activated_at TEXT
+);
 `;
 
 export function openDb(path) {
@@ -129,10 +162,7 @@ export function openDb(path) {
   const db = new DatabaseSync(path);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA);
-  const peerColumns = db.prepare('PRAGMA table_info(vpn_peers)').all();
-  if (!peerColumns.some(col => col.name === 'device_id')) db.exec('ALTER TABLE vpn_peers ADD COLUMN device_id INTEGER');
-  if (!peerColumns.some(col => col.name === 'secret_enc')) db.exec('ALTER TABLE vpn_peers ADD COLUMN secret_enc TEXT');
-  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS vpn_device ON vpn_peers(device_id) WHERE device_id IS NOT NULL');
+  initPlans(db);
   // Databases created before these columns existed get them added in place.
   const cols = db.prepare('PRAGMA table_info(accounts)').all().map((c) => c.name);
   if (!cols.includes('full_name')) db.exec('ALTER TABLE accounts ADD COLUMN full_name TEXT');
@@ -168,13 +198,17 @@ export function openDb(path) {
     `);
   }
   const rcols = db.prepare('PRAGMA table_info(routers)').all().map((c) => c.name);
-  if (!rcols.includes('api_fingerprint')) db.exec('ALTER TABLE routers ADD COLUMN api_fingerprint TEXT');
   if (!rcols.includes('serial')) db.exec('ALTER TABLE routers ADD COLUMN serial TEXT');
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS routers_serial ON routers(serial)');
   // Long-term router token (hashed), issued at enrollment; the router uses it for heartbeats after the enroll token expires.
   if (!rcols.includes('router_token_hash') && !db.prepare('PRAGMA table_info(routers)').all().some((c) => c.name === 'router_token_hash')) {
     db.exec('ALTER TABLE routers ADD COLUMN router_token_hash TEXT');
   }
+  // Phone VPN peers: on_hub = the phone's peer is on the hub now; access_sig = the router addresses its
+  // firewall rules were last written for. Rows from before these columns existed are on the hub.
+  const vcols = db.prepare('PRAGMA table_info(vpn_peers)').all().map((c) => c.name);
+  if (!vcols.includes('on_hub')) db.exec('ALTER TABLE vpn_peers ADD COLUMN on_hub INTEGER NOT NULL DEFAULT 1');
+  if (!vcols.includes('access_sig')) db.exec('ALTER TABLE vpn_peers ADD COLUMN access_sig TEXT');
   const mcols = db.prepare('PRAGMA table_info(metrics)').all().map((c) => c.name);
   if (!mcols.includes('cpu')) db.exec('ALTER TABLE metrics ADD COLUMN cpu INTEGER');
   if (!mcols.includes('mem_free_kb')) db.exec('ALTER TABLE metrics ADD COLUMN mem_free_kb INTEGER');

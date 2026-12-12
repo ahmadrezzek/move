@@ -23,49 +23,59 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ispmanager.app.data.CommentCodec
 import com.ispmanager.app.data.SaleEntry
 import com.ispmanager.app.data.tr
-
-private class Bucket(val label: String, var hsSum: Double = 0.0, var hsN: Int = 0, var bbSum: Double = 0.0, var bbN: Int = 0)
+import com.ispmanager.app.data.salesBuckets
 
 private fun money(v: Double) = "$" + CommentCodec.fmtFee(v)
 
 /** Daily and monthly sales, hotspot cards and broadband payments apart. */
 @Composable
-fun SalesScreen(vm: AppViewModel, onBack: () -> Unit) {
+fun SalesScreen(vm: AppViewModel, onBack: (() -> Unit)? = null, kind: String? = null) {
     val sales by vm.sales.collectAsStateWithLifecycle()
     val loading by vm.loading.collectAsStateWithLifecycle()
-    var tab by remember { mutableStateOf(0) }
+    var tab by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(0) }
     val unit = remember { vm.hotspotUnit() }
     // Reading the cards records the ones used since the last visit.
-    LaunchedEffect(Unit) { vm.loadCards() }
+    LaunchedEffect(kind) { if (kind != SaleEntry.BROADBAND) vm.loadCards() }
 
-    val buckets = sales.groupBy { if (tab == 0) it.date else it.date.take(7) }
-        .map { (key, list) ->
-            Bucket(key).also { b ->
-                list.forEach { e ->
-                    if (e.kind == SaleEntry.HOTSPOT) { b.hsSum += e.amount; b.hsN++ } else { b.bbSum += e.amount; b.bbN++ }
-                }
-            }
-        }.sortedByDescending { it.label }
+    val buckets = remember(sales, kind, tab) { salesBuckets(sales, kind, monthly = tab == 1) }
+
+    val period = java.time.LocalDate.now().toString().take(if (tab == 0) 10 else 7)
+    val now = buckets.firstOrNull { it.label == period }
 
     Column(Modifier.fillMaxSize()) {
-        Bar("Sales", onBack = onBack)
+        if (onBack != null) Bar("Sales", onBack = onBack)
         SegmentTabs(listOf(tr("Daily"), tr("Monthly")), tab, emptyMap()) { tab = it }
         LazyColumn(Modifier.fillMaxSize(), contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (kind != null) item {
+                val hotspot = kind == SaleEntry.HOTSPOT
+                val amount = if (hotspot) CommentCodec.fmtFee(now?.hsSum ?: 0.0) +
+                    (if (unit.isBlank()) "" else " $unit") else money(now?.bbSum ?: 0.0)
+                SectionCard {
+                    Text(if (tab == 0) "Today" else "This month", color = Ui.Muted, fontSize = 13.sp)
+                    Text(amount, fontSize = 28.sp, color = Ui.Primary, fontWeight = FontWeight.Bold)
+                    Text(if (hotspot) tr("Cards used: %s", now?.hsN ?: 0) else tr("Payments received: %s", now?.bbN ?: 0),
+                        fontSize = 13.sp)
+                }
+            }
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("A hotspot card counts on the day it is first used. A broadband month counts on the day it is marked paid.", color = Ui.Muted, fontSize = 12.sp)
-                    OutlinedButton(onClick = { vm.loadCards() }, enabled = !loading, modifier = Modifier.fillMaxWidth()) { Text("Refresh") }
+                    Text(when (kind) {
+                        SaleEntry.BROADBAND -> "Broadband payments by payment date"
+                        SaleEntry.HOTSPOT -> "Card sales by first use"
+                        else -> "A hotspot card counts on the day it is first used. A broadband month counts on the day it is marked paid."
+                    }, color = Ui.Muted, fontSize = 12.sp)
+                    if (kind != SaleEntry.BROADBAND) OutlinedButton(onClick = { vm.loadCards() }, enabled = !loading, modifier = Modifier.fillMaxWidth()) { Text("Refresh") }
                 }
             }
             if (buckets.isEmpty()) item { Text("No sales recorded yet.", color = Ui.Muted, modifier = Modifier.padding(8.dp)) }
             items(buckets, key = { "sales-" + it.label }) { b ->
                 SectionCard {
                     Text(b.label, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    if (kind != SaleEntry.BROADBAND) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(tr("Hotspot") + " (" + b.hsN + ")")
                         Text(CommentCodec.fmtFee(b.hsSum) + if (unit.isBlank()) "" else " $unit", fontWeight = FontWeight.SemiBold)
                     }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    if (kind != SaleEntry.HOTSPOT) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(tr("Broadband") + " (" + b.bbN + ")")
                         Text(money(b.bbSum), fontWeight = FontWeight.SemiBold)
                     }

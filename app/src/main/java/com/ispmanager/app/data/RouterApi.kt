@@ -34,12 +34,13 @@ class PinningTrustManager(private val pinned: String?) : X509TrustManager {
 
     override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
         val fp = fingerprint(chain[0])
-        seen = fp
-        if (pinned != null && !pinned.equals(fp, ignoreCase = true)) {
+        val expected = pinned ?: seen
+        if (expected != null && !expected.equals(fp, ignoreCase = true)) {
             throw CertificateException(
                 tr("The router certificate changed. Test the connection again in the router settings to trust the new one.")
             )
         }
+        seen = fp
     }
 
     override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
@@ -53,13 +54,14 @@ class PinningTrustManager(private val pinned: String?) : X509TrustManager {
 
 /** Thin wrapper over the RouterOS v7 REST API (/rest). */
 class RouterApi(private val conn: RouterConn) {
-    val host: String get() = conn.host
     private val trust = PinningTrustManager(conn.certFingerprint)
     private val base = "${if (conn.useHttps) "https" else "http"}://${conn.host}:${conn.port}/rest"
 
     val seenFingerprint: String? get() = trust.seen
 
     private val client: OkHttpClient = OkHttpClient.Builder().apply {
+        followRedirects(false)
+        followSslRedirects(false)
         connectTimeout(8, TimeUnit.SECONDS)
         readTimeout(20, TimeUnit.SECONDS)
         writeTimeout(20, TimeUnit.SECONDS)
@@ -73,7 +75,7 @@ class RouterApi(private val conn: RouterConn) {
 
     private val json = "application/json".toMediaType()
 
-    private suspend fun call(method: String, path: String, body: JSONObject? = null): String =
+    internal suspend fun call(method: String, path: String, body: JSONObject? = null): String =
         withContext(Dispatchers.IO) {
             val requestBody = when {
                 body != null -> body.toString().toRequestBody(json)
@@ -118,56 +120,6 @@ class RouterApi(private val conn: RouterConn) {
     }
 
     private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
-
-    internal suspend fun entries(path: String, properties: String) =
-        objects(call("GET", "$path?.proplist=$properties"))
-
-    internal suspend fun createEntry(path: String, values: JSONObject): String =
-        JSONObject(call("PUT", path, values)).getString(".id")
-
-    internal suspend fun removeEntry(path: String, id: String) {
-        call("DELETE", "$path/" + enc(id))
-    }
-
-    internal fun verifyManagement(token: String, id: Int, password: String) {
-        ServerApi.verifyManagement(token, id, conn.port, requireNotNull(conn.certFingerprint), password)
-    }
-
-    suspend fun enrollNewRouter(script: String) {
-        check(conn.useHttps && !conn.certFingerprint.isNullOrBlank()) { "Verify HTTPS certificate first" }
-        check(objects(call("GET", "/interface?.proplist=name")).none { it.optString("name") == "wg-isp" })
-        check(objects(call("GET", "/system/scheduler?.proplist=name")).none { it.optString("name") == "aramtek-heartbeat" })
-        call("POST", "/execute", JSONObject().put("script", script))
-    }
-
-    suspend fun checkEnrollment() {
-        val peers = objects(call("GET", "/interface/wireguard/peers?.proplist=interface,last-handshake"))
-        check(peers.any { it.optString("interface") == "wg-isp" && it.optString("last-handshake").isNotBlank() }) {
-            "WireGuard handshake not confirmed"
-        }
-        check(objects(call("GET", "/system/scheduler?.proplist=name")).any { it.optString("name") == "aramtek-heartbeat" })
-        call("GET", "/ip/hotspot?.proplist=.id")
-        call("GET", "/interface/pppoe-server/server?.proplist=.id")
-    }
-
-    suspend fun preflight(): String {
-        val resource = JSONObject(call("GET", "/system/resource"))
-        val version = resource.getString("version")
-        val major = version.substringBefore('.').toIntOrNull() ?: 0
-        val minor = version.substringAfter('.').takeWhile { it.isDigit() }.toIntOrNull() ?: 0
-        require(major > 7 || major == 7 && minor >= 1) { "RouterOS 7.1+ required" }
-        val report = mutableListOf(resource.optString("board-name") + " · " + version)
-        report.add("RAM " + resource.optString("free-memory") + " · HDD " + resource.optString("free-hdd-space"))
-        for (path in listOf("/ip/hotspot", "/interface/pppoe-server/server", "/ppp/profile", "/ip/firewall/filter", "/interface/wireguard")) {
-            val count = runCatching { objects(call("GET", path + "?.proplist=.id")).size.toString() }.getOrDefault("?")
-            report.add("$path · $count")
-        }
-        val users = runCatching { objects(call("GET", "/user?.proplist=name")) }.getOrNull()
-        report.add("sysmon_rest · " + (users?.any { it.optString("name") == "sysmon_rest" } ?: "?"))
-        val cloud = runCatching { JSONObject(call("GET", "/ip/cloud")) }.getOrNull()
-        cloud?.optString("dns-name")?.takeIf { it.isNotBlank() }?.let { report.add("MikroTik Cloud · $it") }
-        return report.joinToString("\n")
-    }
 
     suspend fun systemSummary(): String {
         val o = JSONObject(call("GET", "/system/resource"))
@@ -266,7 +218,7 @@ class RouterApi(private val conn: RouterConn) {
             .put("host", host)
             .put("interval", interval)
             .put("timeout", "2s")
-            .put("comment", comment)
+            .put("comment", AppStamp.mark(comment, "Sector"))
         call("PUT", "/tool/netwatch", body)
     }
 
@@ -274,7 +226,7 @@ class RouterApi(private val conn: RouterConn) {
         val body = JSONObject()
             .put("host", host)
             .put("interval", interval)
-            .put("comment", comment)
+            .put("comment", AppStamp.mark(comment, "Sector", true))
         call("PATCH", "/tool/netwatch/$id", body)
     }
 
@@ -290,6 +242,7 @@ class RouterApi(private val conn: RouterConn) {
         val dishes = mutableListOf<DishWatch>()
         for (o in objects(call("GET", "/tool/netwatch"))) {
             val comment = o.optString("comment")
+            if (o.optString("disabled") == "true") o.put("status", "unknown")
             if (SectorCodec.isSector(comment)) {
                 SectorCodec.parse(
                     o.optString(".id"), o.optString("host"), comment,
@@ -299,7 +252,7 @@ class RouterApi(private val conn: RouterConn) {
                 dishes += DishWatch(
                     id = o.optString(".id"),
                     host = o.optString("host"),
-                    user = comment.substringAfter("|").trim(),
+                    user = AppStamp.original(comment).substringAfter("|").trim(),
                     status = o.optString("status"),
                     since = o.optString("since")
                 )
@@ -313,12 +266,12 @@ class RouterApi(private val conn: RouterConn) {
             .put("host", host)
             .put("interval", "30s")
             .put("timeout", "2s")
-            .put("comment", "Dish | $user")
+            .put("comment", AppStamp.mark("Dish | $user", "Dish"))
         call("PUT", "/tool/netwatch", body)
     }
 
     suspend fun updateDish(id: String, host: String, user: String) {
-        val body = JSONObject().put("host", host).put("comment", "Dish | $user")
+        val body = JSONObject().put("host", host).put("comment", AppStamp.mark("Dish | $user", "Dish", true))
         call("PATCH", "/tool/netwatch/$id", body)
     }
 
@@ -375,7 +328,7 @@ class RouterApi(private val conn: RouterConn) {
         val last = rows.lastOrNull() ?: return PingResult(null, 100, count, 0)
         val sent = last.optString("sent").toIntOrNull() ?: count
         val received = last.optString("received").toIntOrNull() ?: 0
-        val loss = last.optString("packet-loss").toIntOrNull() ?: if (received == 0) 100 else 0
+        val loss = last.optString("packet-loss").removeSuffix("%").toIntOrNull() ?: ((sent - received) * 100 / sent.coerceAtLeast(1)).coerceIn(0, 100)
         val avg = parseRtt(last.optString("avg-rtt"))
         return PingResult(if (received == 0) null else (avg ?: 0.0), loss, sent, received)
     }
@@ -442,7 +395,14 @@ class RouterApi(private val conn: RouterConn) {
         )
     }
 
-    /** The interface the default route leaves through (normally the WAN port). Null if unknown. */
+    suspend fun gatewayAddress(): String {
+        val routes = objects(call("GET", "/ip/route?dst-address=0.0.0.0/0"))
+        return routes.filter { it.optString("active") == "true" && it.optString("routing-table", "main") == "main" }
+            .flatMap { listOf(it.optString("immediate-gw"), it.optString("gateway")) }
+            .map { it.substringBefore('%').trim() }
+            .firstOrNull { android.util.Patterns.IP_ADDRESS.matcher(it).matches() }.orEmpty()
+    }
+
     suspend fun defaultRouteInterface(): String? {
         val routes = objects(call("GET", "/ip/route?dst-address=0.0.0.0/0"))
         val best = routes.firstOrNull { it.optString("active") == "true" } ?: routes.firstOrNull() ?: return null
@@ -450,20 +410,9 @@ class RouterApi(private val conn: RouterConn) {
         return gw.substringAfter('%', "").ifBlank { null }
     }
 
-    suspend fun serialNumber(): String =
-        JSONObject(call("GET", "/system/routerboard")).getString("serial-number").trim().uppercase()
-
     suspend fun createBackup(name: String) {
         call("POST", "/system/backup/save", JSONObject().put("name", name))
         call("POST", "/export", JSONObject().put("file", name))
-    }
-
-    suspend fun restoreBackup(file: RouterFile, password: String) {
-        require(file.name.endsWith(".backup") && file.name.isNotBlank())
-        check(listBackupFiles().any { it.id == file.id && it.name == file.name && it.sizeBytes == file.sizeBytes })
-        val body = JSONObject().put("name", file.name)
-        if (password.isNotEmpty()) body.put("password", password)
-        call("POST", "/system/backup/load", body)
     }
 
     suspend fun listBackupFiles(): List<RouterFile> = objects(call("GET", "/file"))
@@ -756,7 +705,7 @@ class RouterApi(private val conn: RouterConn) {
     suspend fun addDhcpGuard(iface: String, extraValid: List<String>) {
         val own = interfaceMac(iface)
         val valid = (listOf(own) + extraValid).filter { it.isNotBlank() }.joinToString(",")
-        val body = JSONObject().put("interface", iface).put("comment", "isp-app")
+        val body = JSONObject().put("interface", iface).put("comment", AppStamp.mark("isp-app", "DHCP Guard"))
         if (valid.isNotBlank()) body.put("valid-server", valid)
         call("PUT", "/ip/dhcp-server/alert", body)
     }
@@ -841,7 +790,12 @@ class RouterApi(private val conn: RouterConn) {
             .put("max-limit", "1G/1G")
             .put("time", time)
             .put("disabled", disabled.toString())
-            .put("comment", "isp-free")
+            .put("comment", AppStamp.mark("isp-free", "Free Speed"))
+        if (existingId != null) {
+            val old = JSONObject(call("GET", "/queue/simple/$existingId")).optString("comment")
+            require(old.startsWith("isp-free"))
+            body.put("comment", AppStamp.mark(old, "Free Speed", true))
+        }
         if (existingId != null) {
             call("PATCH", "/queue/simple/$existingId", body)
             return

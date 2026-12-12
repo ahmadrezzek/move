@@ -7,7 +7,7 @@ import androidx.security.crypto.MasterKey
 import java.util.UUID
 
 /** The signed-in account on this phone. Encrypted at rest. The subscriber data never lives here. */
-class Session(private val context: Context) {
+class Session(context: Context) {
     private val prefs: SharedPreferences = EncryptedSharedPreferences.create(
         context,
         "account_prefs",
@@ -16,9 +16,62 @@ class Session(private val context: Context) {
         EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
     )
 
-    var token: String?
+    val token: String?
         get() = prefs.getString("token", null)
-        set(v) { prefs.edit().putString("token", v).apply() }
+
+    fun signIn(auth: String, id: Long) {
+        prefs.edit().putLong("account_id", id).putString("token", auth).apply()
+    }
+
+    val activityScope: String
+        get() = prefs.getLong("account_id", 0L).takeIf { it > 0 }?.toString() ?: token.orEmpty()
+
+    // Encrypted outbox. Bind each batch to its original session, even across sign-outs.
+    private fun keyFor(auth: String): String? {
+        val scope = activityScope
+        if (auth != token) return null
+        return "events_" + UUID.nameUUIDFromBytes(scope.toByteArray())
+    }
+
+    @Synchronized
+    fun enqueue(action: String, subscriber: String) {
+        val auth = token ?: return
+        val key = keyFor(auth) ?: return
+        val queue = org.json.JSONArray(prefs.getString(key, "[]") ?: "[]")
+        queue.put(org.json.JSONObject().put("id", UUID.randomUUID().toString())
+            .put("time", System.currentTimeMillis()).put("action", action)
+            .put("subscriber", subscriber.filterNot { it.isISOControl() }.take(100)))
+        prefs.edit().putString(key, queue.toString()).apply()
+    }
+
+    @Synchronized
+    private fun batch(key: String): org.json.JSONArray {
+        val queue = org.json.JSONArray(prefs.getString(key, "[]") ?: "[]")
+        val result = org.json.JSONArray()
+        repeat(minOf(queue.length(), 50)) { result.put(queue.getJSONObject(it)) }
+        return result
+    }
+
+    @Synchronized
+    private fun acknowledge(key: String, sent: org.json.JSONArray) {
+        val queue = org.json.JSONArray(prefs.getString(key, "[]") ?: "[]")
+        val pending = org.json.JSONArray()
+        for (i in sent.length() until queue.length()) pending.put(queue.getJSONObject(i))
+        prefs.edit().putString(key, pending.toString()).apply()
+    }
+
+    fun syncEvents(auth: String, refresh: Boolean): List<ActivityEntry>? {
+        val key = keyFor(auth) ?: return null
+        var changed = refresh
+        while (token == auth) {
+            val sent = batch(key)
+            if (sent.length() == 0) break
+            ServerApi.sendEvents(auth, sent)
+            acknowledge(key, sent)
+            changed = true
+        }
+        return if (changed && token == auth) ServerApi.events(auth) else null
+    }
 
     /** Last licence list received from the server, used while offline within the grace period. */
     var licenceTokens: String?
@@ -36,54 +89,26 @@ class Session(private val context: Context) {
             prefs.edit().putString("client_id", it).apply()
         }
 
-    fun wipeDeletedAccount(expectedToken: String) {
-        if (token != expectedToken) return
-        context.stopService(android.content.Intent(context, com.ispmanager.app.service.MonitorService::class.java))
-        ConnectionStore(context).apply {
-            saveAll(emptyList())
-            saveActiveId(null)
-        }
-        SectorSecrets(context).clear()
-        for (name in listOf("event_log_v2", "activity_log", "sales_v1", "quality_log", "widget_state",
-            "hotspot_template", "card_template", "monitor_prefs")) {
-            context.getSharedPreferences(name, Context.MODE_PRIVATE).edit().clear().commit()
-        }
-        for (name in listOf("usage.json", "card-template.jpg")) context.deleteFile(name)
-        clearSession()
-    }
-
     fun clearSession() {
-        val id = clientId
-        prefs.edit().clear().putString("client_id", id).commit()
+        prefs.edit().remove("token").remove("account_id").remove("licences").apply()
     }
 
-    fun queueSnapshot(name: String, data: String) {
-        check(prefs.edit().putString("pending:$name", data).commit())
-    }
+    private fun scoped(key: String) = key + "_" + UUID.nameUUIDFromBytes(activityScope.toByteArray())
+    var binding: String?
+        get() = prefs.getString(scoped("binding"), null)
+        set(value) { prefs.edit().putString(scoped("binding"), value).commit() }
 
-    fun pendingSnapshots(): Map<String, String> = prefs.all.entries
-        .filter { it.key.startsWith("pending:") }
-        .associate { it.key.removePrefix("pending:") to it.value.toString() }
+    var pendingSetup: String?
+        get() = prefs.getString(scoped("setup"), null)
+        set(value) { prefs.edit().putString(scoped("setup"), value).commit() }
 
-    fun markSynced(name: String, id: Long) {
-        val value = prefs.getString("pending:$name", null) ?: return
-        val edit = prefs.edit().remove("pending:$name").putString("snapshot:$id", value)
-        prefs.all.keys.filter { it.startsWith("snapshot:") }
-            .sortedByDescending { it.substringAfter(':').toLong() }.drop(41).forEach { edit.remove(it) }
-        edit.apply()
-    }
-
-    fun cachedRsc(id: Long): String? = prefs.getString("snapshot:$id", null)?.let {
-        org.json.JSONObject(it).getString("rsc")
-    }
-
-    /** The phone's WireGuard private key. Delivered over HTTPS and stored in encrypted preferences. */
+    /** The phone's WireGuard private key. Generated on this phone and never sent anywhere. */
     var vpnPrivateKey: String?
-        get() = prefs.getString("vpn_private", null)
-        set(v) { prefs.edit().putString("vpn_private", v).apply() }
+        get() = prefs.getString(scoped("vpn_private"), null)
+        set(v) { prefs.edit().putString(scoped("vpn_private"), v).apply() }
 
     /** Hub settings and tunnel address returned by the server, as JSON. */
     var vpnInfo: String?
-        get() = prefs.getString("vpn_info", null)
-        set(v) { prefs.edit().putString("vpn_info", v).apply() }
+        get() = prefs.getString(scoped("vpn_info"), null)
+        set(v) { prefs.edit().putString(scoped("vpn_info"), v).apply() }
 }

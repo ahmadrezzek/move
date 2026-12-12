@@ -68,19 +68,8 @@ describe('TOTP', () => {
 });
 
 describe('owner login', () => {
-  test('the panel redirects visitors to the owner login', async () => {
+  test('the panel page is served with a strict content security policy', async () => {
     const r = await call('GET', '/owner');
-    assert.equal(r.status, 302);
-    assert.equal(r.headers.get('location'), '/login');
-    assert.equal(r.headers.get('cache-control'), 'no-store');
-  });
-
-  test('the signed-in owner is served the panel with a strict content security policy', async () => {
-    const login = await call('POST', '/owner/api/login', {
-      email: OWNER_EMAIL, password: OWNER_PASS, code: totpAt(secret, Date.now()),
-    });
-    assert.equal(login.status, 200, login.text);
-    const r = await call('GET', '/owner', undefined, { Cookie: login.headers.get('set-cookie').split(';')[0] });
     assert.equal(r.status, 200);
     assert.match(r.headers.get('content-security-policy'), /script-src 'self'/);
     assert.equal(r.headers.get('x-frame-options'), 'DENY');

@@ -4,14 +4,6 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** One sale: a hotspot card used for the first time, or a broadband month paid. [date] is yyyy-MM-dd. */
-data class SaleEntry(val id: String, val date: String, val kind: String, val amount: Double, val ref: String) {
-    companion object {
-        const val HOTSPOT = "hotspot"
-        const val BROADBAND = "broadband"
-    }
-}
-
 /**
  * The sales ledger. It is kept on the phone so deleting expired cards or changing a subscriber's months does not erase
  * what was sold. An entry has a fixed id, so recording the same sale twice changes nothing.

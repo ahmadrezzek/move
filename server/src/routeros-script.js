@@ -8,6 +8,12 @@
  *   4. stores the long-term router token it receives, and schedules a heartbeat every minute.
  *
  * Heartbeat reports CPU and memory, and it authenticates with the long-term token only.
+ *
+ * A second scheduler, "aramtek-backup", exports the configuration (with passwords, because a backup that cannot
+ * restore logins is not a backup) and uploads the file to the server with the same long-term token. It runs
+ * often, but the SERVER decides whether a copy is worth keeping (see router-backups.js): it stores the copy only
+ * when the configuration changed, or when the last copy is older than a few hours. Subscribers added to the
+ * hotspot or to PPP alone do not count as a change. The export file stays on the router as well.
  */
 
 /** Escape text for use inside a RouterOS double-quoted string literal. */
@@ -48,31 +54,72 @@ function heartbeatSource(baseUrl, routerId) {
     ':local t [/system resource get total-memory]',
     // $RTOKEN is replaced by the literal "<token>" (quoted) once the real token is known, so the
     // stored scheduler script holds a real string literal, not a bare word RouterOS would try to parse.
-    `/tool fetch url="${baseUrl}/routers/${routerId}/heartbeat" http-method=post http-header-field=("Authorization: Bearer " . "$RTOKEN" . ",Content-Type: application/json") http-data=("{\\"cpu\\":" . $c . ",\\"mem_free\\":" . $f . ",\\"mem_total\\":" . $t . "}") output=none check-certificate=yes`,
+    `:local reply [/tool fetch url="${baseUrl}/routers/${routerId}/heartbeat" http-method=post http-header-field=("Authorization: Bearer " . "$RTOKEN" . ",Content-Type: application/json") http-data=("{\\"cpu\\":" . $c . ",\\"mem_free\\":" . $f . ",\\"mem_total\\":" . $t . "}") output=user as-value check-certificate=yes]`,
+    ':local answer [:deserialize from=json value=($reply->"data")]',
+    ':if (($answer->"command") = "export") do={ :local task [/system scheduler get [find name="aramtek-backup"] on-event]; :local runExport [:parse $task]; $runExport }',
+    ':if (($answer->"command") = "cleanup") do={',
+    '  /system scheduler remove [find name="aramtek-backup"]',
+    '  /system scheduler remove [find name="aramtek-daily"]',
+    '  /ip address remove [find interface="wg-isp" comment="aramtek"]',
+    '  /interface wireguard peers remove [find interface="wg-isp" comment="aramtek-server"]',
+    '  /interface wireguard remove [find name="wg-isp" comment="ARAM-TEK"]',
+    '  /system scheduler remove [find name="aramtek-heartbeat"]',
+    '}',
   ].join('\n');
+}
+
+/**
+ * The backup code that runs on a schedule. Same technique as the heartbeat: the token is spliced in at run
+ * time inside its own quotes. The export is written first, then uploaded as the raw body of a PUT.
+ * Remove temporary files after a successful upload or fetch failure.
+ */
+function backupSource(baseUrl, routerId, binary = false) {
+  const kind = binary ? 'backup' : 'rsc';
+  const file = binary ? 'aramtek-daily.backup' : 'aramtek-auto.rsc';
+  const type = binary ? 'application/octet-stream' : 'text/plain';
+  return [
+    binary ? '/system backup save name="aramtek-daily"' : '/export show-sensitive file="aramtek-auto"',
+    ':delay 3s',
+    ':do {',
+    `/tool fetch url="${baseUrl}/routers/${routerId}/backups?kind=${kind}&trigger=auto" http-method=put upload=yes src-path="${file}" http-header-field=("Authorization: Bearer " . "$RTOKEN" . ",Content-Type: ${type}") output=none check-certificate=yes`,
+    `} on-error={ /file remove [find name="${file}"]; :error "ARAM-TEK upload failed" }`,
+    `/file remove [find name="${file}"]`,
+  ].join('\n');
+}
+
+/** How often the router offers its export. The server keeps a copy only when it is worth keeping. */
+const BACKUP_POLL = '30m';
+
+/**
+ * Turn scheduler source with one $RTOKEN placeholder into a RouterOS expression that builds the stored
+ * script at run time: ("<before>" . $rtoken . "<after>"). The literal pieces carry the quote characters, so
+ * the token ends up inside its own string literal in the stored script, never as a bare word.
+ */
+function spliceToken(src) {
+  const parts = src.split('$RTOKEN');
+  if (parts.length !== 2) throw new Error('scheduler source needs exactly one token placeholder');
+  return `("${rsEscape(parts[0])}" . $rtoken . "${rsEscape(parts[1])}")`;
 }
 
 // Whole tunnel network. The router accepts packets from the hub and from phones that reach it through the hub.
 // Must match the hub's WireGuard network (10.99.0.0/16).
 const TUNNEL_NET = '10.99.0.0/16';
 
-export function buildEnrollScript({ routerId, enrollToken, serverPublicKey, endpoint, endpointPort, serverTunnelIp, tunnelIp, baseUrl, linuxHub = false, automatic = false }) {
+export function buildEnrollScript({ routerId, enrollToken, serverPublicKey, endpoint, endpointPort, serverTunnelIp, tunnelIp, baseUrl }) {
   const base = safeUrl(baseUrl);
   const rid = safeNumber(routerId);
   const tok = safeToken(enrollToken);
   const serverKey = safeKey(serverPublicKey);
-  if (!/^[a-z0-9][a-z0-9.-]{0,251}[a-z0-9]$/i.test(endpoint)) throw new Error('unsafe address');
-  const ep = endpoint;
+  const ep = safeIp(endpoint);
   const port = safeNumber(endpointPort);
   const hubTunnel = safeIp(serverTunnelIp);
   const ownTunnel = safeIp(tunnelIp);
 
-  // The heartbeat source is split around $RTOKEN, then escaped once for the string literal that builds $ev.
-  const src = heartbeatSource(base, rid);
-  const [before, after] = src.split('$RTOKEN');
-  const evExpr = `("${rsEscape(before)}" . $rtoken . "${rsEscape(after)}")`;
+  // Each scheduler source is split around $RTOKEN, then escaped once for the string literal that builds it.
+  const evExpr = spliceToken(heartbeatSource(base, rid));
+  const evbExpr = spliceToken(backupSource(base, rid));
 
-  const manual = [
+  return [
     '# ARAM-TEK enrollment for this router. Paste the whole block into a terminal on the router.',
     '# Always safe to re-run: it first removes any previous ARAM-TEK setup on this router (scheduler,',
     '# tunnel address, peer, wg-isp interface), then builds everything fresh with a new key pair.',
@@ -82,46 +129,46 @@ export function buildEnrollScript({ routerId, enrollToken, serverPublicKey, endp
     '# --- clean up any previous ARAM-TEK setup on this router -----------------------------------',
     '/system scheduler',
     ':if ([:len [find name="aramtek-heartbeat"]] > 0) do={remove [find name="aramtek-heartbeat"]}',
+    ':if ([:len [find name="aramtek-backup"]] > 0) do={remove [find name="aramtek-backup"]}',
+    ':if ([:len [find name="aramtek-daily"]] > 0) do={remove [find name="aramtek-daily"]}',
     '/ip address',
     ':if ([:len [find interface="wg-isp"]] > 0) do={remove [find interface="wg-isp"]}',
     '/interface wireguard peers',
     ':if ([:len [find interface="wg-isp"]] > 0) do={remove [find interface="wg-isp"]}',
     '/interface wireguard',
     ':if ([:len [find name="wg-isp"]] > 0) do={remove [find name="wg-isp"]}',
-  ];
-  const guarded = [
-    ':if ([:len [/interface find where name="wg-isp"]] > 0) do={:error "wg-isp already exists"}',
-    ':if ([:len [/system scheduler find where name="aramtek-heartbeat"]] > 0) do={:error "scheduler already exists"}',
-    `:if ([:len [/ip address find where address~"^${ownTunnel}/"]] > 0) do={:error "address conflict"}`,
-    `:local base "${base}"`,
-    `:local rid ${rid}`,
-    `:local enrollToken "${tok}"`,
-    ':if ([:len [/interface wireguard find where listen-port=13231]] > 0) do={:error "WireGuard port conflict"}',
-  ];
-  return [
-    ...(automatic ? guarded : manual),
     '# --- fresh setup ----------------------------------------------------------------------------',
-    '/interface wireguard add name="wg-isp" listen-port=13231 comment="ARAM-TEK"',
-    ...(automatic ? [':do {'] : []),
+    'add name="wg-isp" listen-port=13231 comment="ARAM-TEK"',
     ':local pub [/interface wireguard get [find name="wg-isp"] public-key]',
-    `/interface wireguard peers add interface="wg-isp" public-key="${serverKey}" endpoint-address=${ep} endpoint-port=${port} allowed-address=${linuxHub ? hubTunnel + '/32' : TUNNEL_NET} persistent-keepalive=25s comment="aramtek-server"`,
-    `/ip address add address=${ownTunnel}/${linuxHub ? 24 : 32} interface="wg-isp" comment="aramtek"`,
+    '/interface wireguard peers',
+    `add interface="wg-isp" public-key="${serverKey}" endpoint-address=${ep} endpoint-port=${port} allowed-address=${TUNNEL_NET} persistent-keepalive=25s comment="aramtek-server"`,
+    '/ip address',
+    `add address=${ownTunnel}/32 interface="wg-isp" comment="aramtek"`,
     ':local res [/tool fetch url=($base . "/routers/" . $rid . "/ping") http-method=post http-header-field=("Authorization: Bearer " . $enrollToken . ",Content-Type: application/json") http-data=("{\\"public_key\\":\\"" . $pub . "\\"}") output=user as-value check-certificate=yes]',
     ':local j [:deserialize from=json value=($res->"data")]',
     ':local rtoken ($j->"router_token")',
     ':if ([:len $rtoken] = 0) do={:error "enrollment failed: the server did not accept this router. Check the output above and the router clock."}',
-    ...(automatic ? [`:if ([/ping address=${hubTunnel} count=3 interface="wg-isp"] = 0) do={:error "tunnel ping failed"}`] : []),
+    '/system scheduler',
     `:local ev ${evExpr}`,
-    '/system scheduler add name="aramtek-heartbeat" interval=1m on-event=$ev',
-    ...(automatic ? [
-      '} on-error={',
-      '/ip address remove [find where interface="wg-isp" and comment="aramtek"]',
-      '/interface wireguard peers remove [find where interface="wg-isp" and comment="aramtek-server"]',
-      '/interface wireguard remove [find where name="wg-isp" and comment="ARAM-TEK"]',
-      ':error "Automatic enrollment failed. Check the hub peer before retrying."',
-      '}',
-    ] : []),
-    ':put "ARAM-TEK: enrolled fresh. Heartbeat runs every minute."',
+    'add name="aramtek-heartbeat" interval=1m on-event=$ev',
+    `:local evb ${evbExpr}`,
+    `add name="aramtek-backup" interval=${BACKUP_POLL} on-event=$evb`,
+    `:local evd ${spliceToken(backupSource(base, rid, true))}`,
+    'add name="aramtek-daily" start-time=03:17:00 interval=1d on-event=$evd',
+    `:put "ARAM-TEK: enrolled fresh. Heartbeat runs every minute; the configuration is backed up to the server when it changes (checked every ${BACKUP_POLL})."`,
     '',
   ].join('\n');
+}
+
+// REST setup installs individual resources. Unlike the manual re-enrolment script,
+// these tasks never reset the interface or remove another installation at startup.
+export function setupTasks(base, id, bearer) {
+  const url = safeUrl(base);
+  const rid = safeNumber(id);
+  const withToken = source => source.replace('$RTOKEN', safeToken(bearer));
+  return [
+    { name: 'aramtek-backup', interval: BACKUP_POLL, source: withToken(backupSource(url, rid)) },
+    { name: 'aramtek-daily', interval: '1d', source: withToken(backupSource(url, rid, true)) },
+    { name: 'aramtek-heartbeat', interval: '1m', source: withToken(heartbeatSource(url, rid)) },
+  ];
 }

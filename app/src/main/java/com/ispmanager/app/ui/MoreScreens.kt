@@ -12,6 +12,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -29,16 +32,24 @@ import java.util.Locale
 /** What the user changed in the app, newest first. */
 @Composable
 fun ActivityScreen(vm: AppViewModel, onBack: () -> Unit) {
-    val items by vm.activity.collectAsStateWithLifecycle()
+    val local by vm.activity.collectAsStateWithLifecycle()
+    val synced by vm.syncedActivity.collectAsStateWithLifecycle()
+    var remote by remember { mutableStateOf(false) }
+    val items = if (remote) synced else local
     val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.US)
     Column(Modifier.fillMaxSize()) {
         Bar("Activity log", onBack = onBack, actions = {
-            if (items.isNotEmpty()) TextButton(onClick = { vm.clearActivity() }) { Text("Clear") }
+            if (!remote && items.isNotEmpty()) TextButton(onClick = { vm.clearActivity() }) { Text("Clear") }
         })
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            Text("Actions and subscriber names sync to the server. Clearing only affects this device.", color = Ui.Muted)
+            Row {
+                TextButton(onClick = { remote = false }, enabled = remote) { Text("This device") }
+                TextButton(onClick = { remote = true }, enabled = !remote) { Text("Account activity") }
+            }
             if (items.isEmpty()) Text("Nothing yet. Changes you make are listed here.", color = Ui.Muted)
             else SectionCard {
                 items.forEach {
@@ -91,28 +102,24 @@ fun ApiGuideScreen(onBack: () -> Unit) {
     }
 }
 
-/** Sectors, ports and alerts together: everything about the network, split by tabs. */
+/** Network inventory and diagnostics: everything about the network, split by tabs. */
 @Composable
 fun NetworkScreen(
     vm: AppViewModel,
     tab: Int,
     onTab: (Int) -> Unit,
-    badge: Int,
     onOpenSector: (String) -> Unit,
     onOpenSub: (String) -> Unit,
     onAddSector: () -> Unit,
-    onOpenSettings: () -> Unit,
     onOpenDishTools: () -> Unit
 ) {
     Column(Modifier.fillMaxSize()) {
-        Bar("Network")
-        SegmentTabs(listOf(tr("Sectors"), tr("Receivers"), tr("Discover"), tr("Ports"), tr("Alerts")), tab, mapOf(4 to badge), onTab)
+        SectionTabs(listOf("Sectors", "Receivers", "Discover", "Ports"), tab, onTab)
         when (tab) {
             0 -> SectorsScreen(vm, onOpen = onOpenSector, onAdd = onAddSector, embedded = true)
             1 -> ReceiversScreen(vm, onContinue = onOpenDishTools)
             2 -> DiscoveryScreen(vm, onOpenSub = onOpenSub)
             3 -> PortsScreen(vm, embedded = true)
-            else -> AlertsScreen(vm, onOpenSector = onOpenSector, onOpenSub = onOpenSub, onOpenTools = onOpenSettings, embedded = true)
         }
     }
 }

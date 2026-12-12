@@ -87,10 +87,7 @@ fun AddRouterScreen(onDone: () -> Unit) {
             OutlinedButton(onClick = onDone, modifier = Modifier.fillMaxWidth()) { Text(tr("Cancel")) }
         }
     } else {
-        Column(Modifier.fillMaxSize()) {
-            AutoSetup(serial.trim(), onDone)
-            ScriptStep(current, context, onDone)
-        }
+        ScriptStep(current, context, onDone)
     }
 }
 
@@ -101,7 +98,7 @@ fun ScriptStep(script: String, context: Context, onDone: () -> Unit, heading: St
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(heading, style = MaterialTheme.typography.titleMedium)
-        Text(tr("1. Open the router in Winbox and go to New Terminal.\n2. Copy the script below and paste it into the terminal, then press Enter. It first removes any previous aram-tek setup on the router, then builds it fresh.\n3. Wait for the message \"enrolled\". The router then sends its status every minute."))
+        Text(tr("1. Open the router in Winbox and go to New Terminal.\n2. Copy the script below and paste it into the terminal, then press Enter. It first removes any previous ARAM-TEK setup on the router, then builds it fresh.\n3. Wait for the message \"enrolled\". The router then sends its status every minute."))
         Text(
             script,
             fontFamily = FontFamily.Monospace,
@@ -121,7 +118,7 @@ fun ScriptStep(script: String, context: Context, onDone: () -> Unit, heading: St
 /**
  * Fetches a brand-new setup script for a router that was already added. Getting a fresh script here
  * invalidates any script fetched earlier for this router, and running it on the router replaces its
- * whole aram-tek setup (new key pair); the server then swaps the matching peer on the hub to match.
+ * whole ARAM-TEK setup (new key pair); the server then swaps the matching peer on the hub to match.
  */
 @Composable
 fun RouterScriptScreen(routerId: Int, onBack: () -> Unit) {

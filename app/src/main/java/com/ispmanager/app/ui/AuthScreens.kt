@@ -89,7 +89,7 @@ fun AccountGate(content: @Composable () -> Unit) {
                 }
             },
         )
-        GateState.Granted -> content()
+        GateState.Granted -> AccessProvider(session, content)
     }
 }
 
@@ -103,11 +103,7 @@ private fun checkAccess(session: Session): GateState {
         grant(list, pem)
     } catch (e: ServerException) {
         when (e.code) {
-            401 -> {
-                if (runCatching { ServerApi.deleted(token) }.getOrDefault(false)) session.wipeDeletedAccount(token)
-                else session.clearSession()
-                GateState.SignedOut
-            }
+            401 -> { session.clearSession(); GateState.SignedOut }
             0 -> offline(session)
             else -> GateState.Blocked(tr(e.message ?: "Could not reach the server"))
         }
@@ -135,7 +131,7 @@ private fun signOut(session: Session) {
 
 private fun activationText(email: String, fullName: String = "", networkName: String = "", phone: String = ""): String =
     buildString {
-        append("طلب تفعيل حساب aram-tek\n")
+        append("طلب تفعيل حساب ARAM-TEK\n")
         if (fullName.isNotBlank()) append("الاسم: $fullName\n")
         if (networkName.isNotBlank()) append("اسم الشبكة: $networkName\n")
         append("البريد: $email\n")
@@ -176,10 +172,10 @@ private fun AuthScreen(session: Session, onSignedIn: () -> Unit, onPending: (Str
                     }
                     onPending(activationText(email.trim(), fullName.trim(), networkName.trim(), phone.trim()))
                 } else {
-                    val token = withContext(Dispatchers.IO) {
+                    val login = withContext(Dispatchers.IO) {
                         ServerApi.login(email.trim(), password, session.clientId, Build.MODEL ?: "phone")
                     }
-                    session.token = token
+                    session.signIn(login.getString("token"), login.optLong("account_id", 0L))
                     session.licenceTokens = null
                     onSignedIn()
                 }
@@ -199,12 +195,6 @@ private fun AuthScreen(session: Session, onSignedIn: () -> Unit, onPending: (Str
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        androidx.compose.foundation.Image(
-            painter = androidx.compose.ui.res.painterResource(com.ispmanager.app.R.drawable.aram_logo),
-            contentDescription = "آرام نت",
-            modifier = Modifier.fillMaxWidth()
-        )
-        Text("aram-tek", style = MaterialTheme.typography.headlineMedium)
         Text(if (signup) tr("Create account") else tr("Sign in"), style = MaterialTheme.typography.titleMedium)
         if (signup) {
             OutlinedTextField(fullName, { fullName = it }, label = { Text(tr("Full name")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -218,6 +208,7 @@ private fun AuthScreen(session: Session, onSignedIn: () -> Unit, onPending: (Str
             visualTransformation = PasswordVisualTransformation(),
             keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Password), modifier = Modifier.fillMaxWidth())
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        Text(tr("Actions and subscriber names sync to the server and are visible to the service owner."), style = MaterialTheme.typography.bodySmall)
         Button(onClick = { submit() }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
             Text(if (signup) tr("Create account") else tr("Sign in"))
         }

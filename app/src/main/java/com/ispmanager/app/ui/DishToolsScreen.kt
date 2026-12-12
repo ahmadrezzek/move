@@ -36,7 +36,6 @@ import com.ispmanager.app.data.tr
  */
 @Composable
 fun DishToolsScreen(vm: AppViewModel, onBack: () -> Unit, onOpenSector: (String) -> Unit) {
-    val activity = androidx.compose.ui.platform.LocalContext.current as? com.ispmanager.app.MainActivity
     val subs by vm.subscribers.collectAsStateWithLifecycle()
     val sectors by vm.sectors.collectAsStateWithLifecycle()
     val sel by vm.dishSel.collectAsStateWithLifecycle()
@@ -100,17 +99,6 @@ fun DishToolsScreen(vm: AppViewModel, onBack: () -> Unit, onOpenSector: (String)
                         enabled = !busy && ok > 0, modifier = Modifier.fillMaxWidth(),
                         onClick = { vm.inspectDishes(chosen.filter { runs[it.username]?.state == 2 }.map { it.username }.take(3)) }
                     ) { Text("Inspect the configuration (first 3, read only)") }
-                    val target = chosen.singleOrNull()
-                    if (target != null && ok == 1) {
-                        OutlinedButton(enabled = !busy && activity != null, onClick = {
-                            activity?.pickFile("*/*") { uri ->
-                                if (uri != null) vm.stageFirmware(target.username, uri)
-                            }
-                        }) {
-                            Text(if (com.ispmanager.app.data.I18n.current == com.ispmanager.app.data.Lang.AR)
-                                "رفع ملف Firmware إلى الجهاز دون تثبيت" else "Upload firmware without installing")
-                        }
-                    }
                     chosen.forEach { RunRow(it.label, it.info.dishIp, runs[it.username]) }
                 }
                 else -> SettingsStep(vm, verified, apKeys, sectors, runs, busy, onOpenSector)

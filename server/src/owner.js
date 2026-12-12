@@ -1,3 +1,4 @@
+import { plans,features,policy,changePlan } from './plans.js';
 /**
  * Owner panel: a separate login for the app owner (not clients), protected by password + TOTP,
  * with a server-side session cookie. Every change is written to the audit log under the owner's email.
@@ -11,10 +12,6 @@ import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { hashPassword, verifyPassword, sha256, nowIso, normalizeEmail, normalizePhone, cleanName, Limiter, encrypt, decrypt } from './util.js';
 import { newSecret, verifyTotp, otpauthUri } from './totp.js';
-
-import { history, snapshot, eraseAccount, revokePhones } from './network.js';
-import { files, getFile } from './device-files.js';
-import { releases } from './releases.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const UI_DIR = join(here, 'owner-ui');
@@ -69,7 +66,7 @@ export function createOwner(db, cfg, email, password) {
   return { secret, uri: otpauthUri(secret, e) };
 }
 
-export function createOwnerRoutes(db, cfg, wgAdapter) {
+export function createOwnerRoutes(db, cfg, wgAdapter, { releases, routerBackups, vpnAccess, deleting = new Set(), active = new Map() } = {}) {
   const limiter = new Limiter(cfg.loginPerMinute, 60_000);
   const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
 
@@ -112,19 +109,10 @@ export function createOwnerRoutes(db, cfg, wgAdapter) {
 
   /** Returns true when the request was handled. */
   async function handleOwner(req, res, parts, method) {
-    // Older versions of the sign-in page submitted to this URL.
-    if (method === 'POST' && parts.join('/') === 'web/api/login') {
-      return loginWithBody(req, res, await readJson(req));
-    }
     if (parts[0] !== 'owner') return false;
 
     // ---- static UI ----------------------------------------------------------------
     if (method === 'GET' && parts.length === 1) {
-      if (!session(req)) {
-        res.writeHead(302, { Location: '/login', 'Cache-Control': 'no-store' });
-        res.end();
-        return true;
-      }
       res.writeHead(200, HEADERS_HTML);
       res.end(readFileSync(join(UI_DIR, 'index.html')));
       return true;
@@ -138,21 +126,36 @@ export function createOwnerRoutes(db, cfg, wgAdapter) {
 
     // ---- login: password, then TOTP. Two-factor is mandatory. ---------------------
     if (method === 'POST' && parts[2] === 'login') {
-      return loginWithBody(req, res, await readJson(req));
+      return loginWithBody(req, res, await readJson(req)), true;
     }
 
     // Everything below needs a valid session.
     const s = session(req);
     if (!s) return fail(res, 401, 'sign in required'), true;
     const actor = `owner:${s.email}`;
-    if (parts[2] === 'releases') {
-      await releases(db, cfg, req, parts,
-        (status, data) => send(res, status, data),
-        (action, detail) => audit(null, actor, action, detail),
-        () => session(req)?.id === s.id);
-      return true;
-    }
 
+    if (parts[2] === 'plans' && parts.length === 3) {
+      if (method === 'GET') {
+        const accounts = db.prepare('SELECT id,email,network_name FROM accounts WHERE activated_at IS NOT NULL ORDER BY id DESC').all();
+        send(res,200,{features,plans:plans(db),accounts:accounts.map(a=>({...a,...policy(db,a.id)}))});
+        return true;
+      }
+      if (method === 'POST') {
+        const body = await readJson(req);
+        if (deleting.has(body?.account)) return fail(res,409,'account removal in progress'),true;
+        db.exec('BEGIN IMMEDIATE');
+        let result;
+        try {
+          result = changePlan(db,body,(id,action,detail)=>audit(id,actor,action,detail));
+          db.exec(result.error ? 'ROLLBACK' : 'COMMIT');
+        } catch(e) { db.exec('ROLLBACK'); throw e; }
+        if (result.error) return fail(res,400,result.error),true;
+        if (result.account) vpnAccess?.syncSoon(result.account);
+        else for (const a of db.prepare('SELECT DISTINCT account_id FROM vpn_peers').all()) vpnAccess?.syncSoon(a.account_id);
+        send(res,200,result);
+        return true;
+      }
+    }
     if (method === 'POST' && parts[2] === 'logout') {
       db.prepare('DELETE FROM owner_sessions WHERE token_hash = ?').run(sha256(cookieValue(req, COOKIE)));
       audit(null, actor, 'owner.logout', null);
@@ -164,50 +167,59 @@ export function createOwnerRoutes(db, cfg, wgAdapter) {
       return true;
     }
 
-    if (parts[2] === 'accounts' && parts.length >= 4 && /^\d+$/.test(parts[3])) {
-      const id = Number(parts[3]);
-      if (method === 'POST' && parts[4] === 'notifications' && parts.length === 5) {
-        const body = await readJson(req);
-        const message = cleanName(body.message ?? '', 500);
-        if (!message) return fail(res, 400, 'message required'), true;
-        if (!db.prepare('SELECT id FROM accounts WHERE id=?').get(id)) return fail(res, 404, 'account not found'), true;
-        audit(id, actor, 'notification', message);
-
-        return send(res, 201, { delivered_to_inbox: true }), true;
-      }
-      if (method === 'GET' && parts[4] === 'files') {
-        if (parts.length === 5) return send(res, 200, files(db, id)), true;
-        const file = getFile(db, cfg, id, parts[5]);
-        if (!file) return fail(res, 404, 'not found'), true;
-        audit(id, actor, 'file.download', parts[5]);
-        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store',
-          'Content-Disposition': `attachment; filename="${file.name}"`, 'X-SHA256': file.digest });
-        res.end(file.bytes);
+    if (parts[2] === 'accounts' && parts.length === 4 && ['GET', 'DELETE'].includes(method)) {
+      const id = accountIdOf(parts, 3);
+      if (!Number.isSafeInteger(id) || id < 1) return fail(res, 400, 'invalid account id'), true;
+      const body = method === 'DELETE' ? await readJson(req) : null;
+      const account = db.prepare('SELECT id,email,network_name FROM accounts WHERE id = ?').get(id);
+      if (!account) return fail(res, 404, 'account not found'), true;
+      const routers = db.prepare('SELECT id,name,serial,last_seen,public_key,router_token_hash FROM routers WHERE account_id = ?').all(id);
+      if (method === 'GET') {
+        const activity = db.prepare('SELECT at,actor,action,detail FROM audit WHERE account_id = ? ORDER BY id DESC LIMIT 200').all(id);
+        send(res, 200, { activity, routers: routers.map(({ public_key, router_token_hash, ...r }) => ({
+          ...r, network_name: account.network_name,
+          online: !!r.last_seen && Date.now() - Date.parse(r.last_seen) < cfg.onlineSeconds * 1000,
+        })) });
         return true;
       }
-      if (method === 'GET' && parts[4] === 'snapshots') {
-        if (parts.length === 5) return send(res, 200, history(db, id)), true;
-        const data = snapshot(db, cfg, id, parts[5]);
-        if (!data) return fail(res, 404, 'not found'), true;
-        audit(id, actor, 'snapshot.download', parts[5]);
-        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store',
-          'Content-Disposition': `attachment; filename="snapshot-${Number(parts[5])}.rsc"` });
-        res.end(data.rsc);
-        return true;
-      }
-      if (method === 'DELETE' && parts.length === 4) {
-        const body = await readJson(req);
-        const account = db.prepare('SELECT email FROM accounts WHERE id=?').get(id);
-        if (!account) return fail(res, 404, 'account not found'), true;
-        if (body.confirm !== 'DELETE' || body.email !== account.email) return fail(res, 400, 'confirmation required'), true;
-        try { await eraseAccount(db, wgAdapter, id, actor); }
-        catch {
-          audit(id, actor, 'account.delete_pending', 'retry required');
-          return fail(res, 503, 'تعذّر إكمال الحذف. الحساب معطّل، أعد المحاولة.'), true;
+      if (body?.confirm !== true || body.email !== account.email) return fail(res, 400, 'confirmation required'), true;
+      if (deleting.has(id) || active.has(id)) return fail(res, 409, 'الحساب مشغول، أعد المحاولة'), true;
+      deleting.add(id);
+      try {
+        db.prepare('UPDATE accounts SET disabled = 1 WHERE id = ?').run(id);
+        const result = await vpnAccess.sync(id, { force: true });
+        if (result.failures) throw new Error('phone cleanup failed');
+        for (const r of routers) {
+          const pending = db.prepare('SELECT public_key FROM setup_pending WHERE router_id=?').get(r.id);
+          if (pending) await wgAdapter.removePeer({ publicKey: pending.public_key });
+          if (r.public_key) await wgAdapter.removePeer({ publicKey: r.public_key });
         }
-        return send(res, 200, { deleted: id }), true;
+        for (const r of routers) await routerBackups.removeAll(r.id);
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          db.prepare('DELETE FROM cleanup_receipts WHERE expires_at <= ?').run(nowIso());
+          for (const r of routers) {
+            if (!r.router_token_hash) continue;
+            db.prepare('INSERT OR REPLACE INTO cleanup_receipts VALUES (?,?)')
+              .run(sha256(r.id + ':' + r.router_token_hash), new Date(Date.now() + 30 * 86400000).toISOString());
+          }
+          db.prepare('DELETE FROM audit WHERE account_id = ?').run(id);
+          db.prepare('DELETE FROM accounts WHERE id = ?').run(id);
+          audit(null, 'system', 'account.deleted', '#' + id);
+          db.exec('COMMIT');
+        } catch (e) {
+          db.exec('ROLLBACK');
+          throw e;
+        }
+        send(res, 200, { deleted: true });
+      } catch {
+        fail(res, 503, 'تعذر إكمال الحذف. الحساب معطّل، تحقق من الاتصال والتخزين ثم أعد المحاولة.');
+      } finally {
+        deleting.delete(id);
       }
+      return true;
     }
+    if (parts[2] === 'accounts' && deleting.has(Number(parts[3]))) return fail(res, 409, 'account removal in progress'), true;
 
     if (method === 'GET' && parts[2] === 'accounts' && parts.length === 3) {
       const rows = db.prepare(`
@@ -262,6 +274,7 @@ export function createOwnerRoutes(db, cfg, wgAdapter) {
       const id = Number(db.prepare("INSERT INTO licences (account_id, serial, plan, status, starts_at, expires_at, created_at) VALUES (?, NULL, 'trial', 'active', ?, ?, ?)")
         .run(accountId, now, expires, now).lastInsertRowid);
       audit(accountId, actor, 'licence.create', `+${days}d`);
+      vpnAccess?.syncSoon(accountId);
       send(res, 200, { id, expires_at: expires });
       return true;
     }
@@ -276,6 +289,7 @@ export function createOwnerRoutes(db, cfg, wgAdapter) {
       const expires = new Date(base + days * 86_400_000).toISOString();
       db.prepare("UPDATE licences SET expires_at = ?, status = 'active' WHERE id = ?").run(expires, lic.id);
       audit(lic.account_id, actor, 'licence.extend', `${lic.serial ?? 'no router yet'} +${days}`);
+      vpnAccess?.syncSoon(lic.account_id);
       send(res, 200, { id: lic.id, expires_at: expires });
       return true;
     }
@@ -299,8 +313,20 @@ export function createOwnerRoutes(db, cfg, wgAdapter) {
       const acc = db.prepare('SELECT id, activated_at FROM accounts WHERE id = ?').get(accountId);
       if (!acc) return fail(res, 404, 'account not found'), true;
       if (!acc.activated_at) {
-        db.prepare('UPDATE accounts SET activated_at = ? WHERE id = ?').run(nowIso(), accountId);
-        audit(accountId, actor, 'account.activate', null);
+        const now = nowIso();
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          const changed = db.prepare('UPDATE accounts SET activated_at = ? WHERE id = ? AND activated_at IS NULL').run(now, accountId);
+          if (changed.changes && !db.prepare('SELECT 1 FROM licences WHERE account_id=?').get(accountId)) {
+            const until = new Date(Date.parse(now) + 120 * 3600000).toISOString();
+            db.prepare("INSERT INTO licences(account_id,serial,plan,status,starts_at,expires_at,created_at) VALUES (?,NULL,'trial','active',?,?,?)")
+              .run(accountId, now, until, now);
+            audit(accountId, actor, 'licence.create', '+5d');
+          }
+          if (changed.changes) audit(accountId, actor, 'account.activate', null);
+          db.exec('COMMIT');
+        } catch (e) { db.exec('ROLLBACK'); throw e; }
+        vpnAccess?.syncSoon(accountId);
       }
       send(res, 200, { id: accountId, activated: true });
       return true;
@@ -312,8 +338,8 @@ export function createOwnerRoutes(db, cfg, wgAdapter) {
       const disabled = body.disabled ? 1 : 0;
       const r = db.prepare('UPDATE accounts SET disabled = ? WHERE id = ?').run(disabled, accountId);
       if (!r.changes) return fail(res, 404, 'account not found'), true;
-      if (disabled) await revokePhones(db, wgAdapter, accountId);
       audit(accountId, actor, disabled ? 'account.disable' : 'account.enable', null);
+      vpnAccess?.syncSoon(accountId); // a disabled account loses its phones at once
       send(res, 200, { id: accountId, disabled: !!disabled });
       return true;
     }
@@ -341,11 +367,29 @@ export function createOwnerRoutes(db, cfg, wgAdapter) {
       const routerId = Number(parts[3]);
       const router = db.prepare('SELECT * FROM routers WHERE id = ?').get(routerId);
       if (!router) return fail(res, 404, 'router not found'), true;
-      await revokePhones(db, wgAdapter, router.account_id);
-      if (router.public_key) await wgAdapter.removePeer({ publicKey: router.public_key });
+      if (active.has(router.account_id)) return fail(res, 409, 'router busy'), true;
+      const pending = db.prepare('SELECT public_key FROM setup_pending WHERE router_id=?').get(routerId);
+      if (pending) await wgAdapter.removePeer({ publicKey: pending.public_key });
+      if (router.public_key) {
+        try { await wgAdapter.removePeer({ publicKey: router.public_key }); } catch (e) { /* log but don't block */ }
+      }
+      if (routerBackups) await routerBackups.removeAll(routerId); // exports hold passwords: they go with the router
       db.prepare('DELETE FROM routers WHERE id = ?').run(routerId);
       audit(router.account_id, actor, 'router.remove', router.serial ?? router.name);
+      vpnAccess?.syncSoon(router.account_id);
       send(res, 200, { message: 'router removed' });
+      return true;
+    }
+
+    // Router backups: list, compare and download a client's exports (see router-backups.js).
+    if (parts[2] === 'routers' && parts[4] === 'backups' && routerBackups) {
+      await routerBackups.handleOwnerPath(req, res, parts, method, { actor, audit });
+      return true;
+    }
+
+    // App releases: upload an APK, roll back to an older one, delete an archived one (see releases.js).
+    if (parts[2] === 'releases' && releases) {
+      await releases.handleOwnerApi(req, res, parts, method, actor, audit);
       return true;
     }
 
@@ -357,6 +401,7 @@ export function createOwnerRoutes(db, cfg, wgAdapter) {
 
     return fail(res, 404, 'not found'), true;
   }
+  handleOwner.loginWithBody = loginWithBody;
   return handleOwner;
 }
 

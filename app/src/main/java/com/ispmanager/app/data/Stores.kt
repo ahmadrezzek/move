@@ -9,8 +9,9 @@ import java.time.LocalDate
 /** What the user did in the app (disable, speed change, payment...), newest first. */
 data class ActivityEntry(val time: Long, val text: String)
 
-class ActivityLog(context: Context) {
-    private val prefs = context.getSharedPreferences("activity_log", Context.MODE_PRIVATE)
+class ActivityLog(context: Context, auth: String = "") {
+    private val scope = java.util.UUID.nameUUIDFromBytes(auth.toByteArray())
+    private val prefs = context.getSharedPreferences("activity_log_$scope", Context.MODE_PRIVATE)
 
     @Synchronized
     fun all(): List<ActivityEntry> {

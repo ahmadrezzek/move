@@ -13,7 +13,7 @@ import java.util.concurrent.TimeUnit
 /** code 0 means the server could not be reached (no network). */
 class ServerException(message: String, val code: Int = 0) : Exception(message)
 
-/** Calls to the aram-tek licensing server. Blocking: run on Dispatchers.IO. */
+/** Calls to the ARAM-TEK licensing server. Blocking: run on Dispatchers.IO. */
 object ServerApi {
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -41,62 +41,36 @@ object ServerApi {
         return data
     }
 
-    fun uploadFile(token: String, serial: String, name: String, kind: String, source: String, bytes: ByteArray) {
-        val body = JSONObject().put("serial", serial).put("name", name).put("kind", kind)
-            .put("source", source).put("data", android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP))
-        val result = call("POST", "/account/files", body, token)
-        check(result.getString("digest") == digest(bytes)) { "Backup checksum mismatch" }
-    }
-
-    fun files(token: String): JSONArray = call("GET", "/account/files", token = token).getJSONArray("items")
-
-    fun downloadFile(token: String, id: Long): ByteArray {
-        val result = call("GET", "/account/files/$id", token = token)
-        val bytes = android.util.Base64.decode(result.getString("data"), android.util.Base64.DEFAULT)
-        check(result.getString("digest") == digest(bytes)) { "Backup checksum mismatch" }
-        return bytes
-    }
-
-    private fun digest(bytes: ByteArray) = java.security.MessageDigest.getInstance("SHA-256")
-        .digest(bytes).joinToString("") { "%02x".format(it) }
-
-    fun uploadSnapshot(token: String, body: JSONObject): Long =
-        call("POST", "/account/snapshots", body, token).getLong("id")
-
-    fun history(token: String): JSONArray =
-        call("GET", "/account/snapshots", token = token).getJSONArray("items")
-
-    fun rsc(token: String, id: Long): String =
-        call("GET", "/account/snapshots/$id", token = token).getString("rsc")
-
-    fun deleted(token: String): Boolean =
-        call("GET", "/account/deletion", token = token).getBoolean("deleted")
-
-    fun notifications(token: String, after: Long = 0): JSONArray =
-        call("GET", "/account/notifications?after=$after", token = token).getJSONArray("items")
-
     fun sendEvents(token: String, events: JSONArray) {
-        call("POST", "/account/events", JSONObject().put("events", events), token)
+        val response = call("POST", "/account/events", JSONObject().put("events", events), token)
+        if (!response.has("stored")) throw ServerException("Missing event acknowledgement")
     }
 
-    fun certificateScript(token: String, ip: String, port: Int): String =
-        call("POST", "/account/certificate-script", JSONObject().put("ip", ip).put("port", port), token).getString("script")
+    fun events(token: String): List<ActivityEntry> {
+        val rows = call("GET", "/account/events", token = token).getJSONArray("events")
+        return (0 until rows.length()).map { i ->
+            val e = rows.getJSONObject(i)
+            ActivityEntry(java.time.Instant.parse(e.getString("at")).toEpochMilli(), e.getString("detail"))
+        }
+    }
 
-    fun servicePlan(token: String, id: Int, options: JSONObject): JSONObject =
-        call("POST", "/routers/$id/service-plan", options, token)
+    fun setup(auth: String, id: Int, action: String, attempt: String, body: JSONObject = JSONObject()): JSONObject =
+        call("POST", "/routers/$id/setup/$action", body.put("attempt", attempt), auth)
 
-    fun verifyManagement(token: String, id: Int, port: Int, fingerprint: String, password: String) {
-        val body = JSONObject().put("port", port).put("fingerprint", fingerprint).put("password", password)
-        check(call("POST", "/routers/$id/verify-rest", body, token).getBoolean("verified"))
+    fun account(token: String) = call("GET", "/account", token = token)
+
+    fun updateAccount(token: String, password: Boolean, body: JSONObject) {
+        val route = if (password) "/account/password" else "/account/profile"
+        if (!call("POST", route, body, token).optBoolean("updated")) throw ServerException("Update failed")
     }
 
     fun publicKey(): String = call("GET", "/licence/public-key").getString("public_key")
 
     /** Returns the session token. Throws ServerException (403 "account pending activation" while waiting). */
-    fun login(email: String, password: String, clientId: String, deviceName: String): String =
+    fun login(email: String, password: String, clientId: String, deviceName: String): JSONObject =
         call("POST", "/auth/login", JSONObject()
             .put("email", email).put("password", password)
-            .put("client_id", clientId).put("device_name", deviceName)).getString("token")
+            .put("client_id", clientId).put("device_name", deviceName))
 
     fun signup(email: String, phone: String, fullName: String, networkName: String, password: String) {
         call("POST", "/auth/signup", JSONObject()
@@ -112,6 +86,9 @@ object ServerApi {
     }
 
     /** Routers of this account: id, name, serial, tunnel_ip, last_seen (ISO time or null), latency_ms. */
+    fun backups(token: String, router: Int): JSONArray =
+        call("GET", "/routers/$router/backups", token = token).getJSONArray("backups")
+
     fun routers(token: String): JSONArray {
         val req = Request.Builder().url(BuildConfig.SERVER_URL + "/routers")
             .header("Authorization", "Bearer $token").get().build()
@@ -130,9 +107,8 @@ object ServerApi {
         call("POST", "/routers", JSONObject().put("serial", serial).put("name", name), token = token).getInt("id")
 
     /** Enrollment script for one router. Paste it into the router's terminal. Valid for a limited time. */
-    fun routerScript(token: String, routerId: Int, automatic: Boolean = false): String {
-        val endpoint = if (automatic) "automatic-script" else "script"
-        val req = Request.Builder().url(BuildConfig.SERVER_URL + "/routers/$routerId/$endpoint")
+    fun routerScript(token: String, routerId: Int): String {
+        val req = Request.Builder().url(BuildConfig.SERVER_URL + "/routers/$routerId/script")
             .header("Authorization", "Bearer $token").get().build()
         val res = try { http.newCall(req).execute() } catch (e: IOException) {
             throw ServerException("could not reach the server")
@@ -147,10 +123,7 @@ object ServerApi {
         return text
     }
 
-    fun registerVpn(token: String): JSONObject =
-        call("POST", "/account/vpn", JSONObject().put("managed", true), token = token)
-
-    fun disconnectVpn(token: String) {
-        call("DELETE", "/account/vpn", token = token)
-    }
+    /** Registers this phone's public key. The server returns the tunnel address and hub settings. */
+    fun registerVpn(token: String, publicKey: String): JSONObject =
+        call("POST", "/account/vpn", JSONObject().put("public_key", publicKey), token = token)
 }

@@ -65,6 +65,7 @@ private val MONTHS = listOf("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Au
 
 @Composable
 fun DetailScreen(vm: AppViewModel, id: String, onBack: () -> Unit, onEdit: () -> Unit) {
+    val canBill = "billing" in LocalAccess.current.flags
     val subs by vm.subscribers.collectAsStateWithLifecycle()
     val profiles by vm.profiles.collectAsStateWithLifecycle()
     val dishes by vm.dishes.collectAsStateWithLifecycle()
@@ -193,7 +194,7 @@ fun DetailScreen(vm: AppViewModel, id: String, onBack: () -> Unit, onEdit: () ->
                     IconAction(Icons.Filled.Router, "Router", Modifier.weight(1f), enabled = s.online) {
                         openWeb(context, s.address) { vm.message.value = tr("Cannot open the page.") }
                     }
-                    IconAction(Icons.Filled.CellTower, "Sector", Modifier.weight(1f), enabled = sectorOf != null) {
+                    IconAction(Icons.Filled.CellTower, "Sector", Modifier.weight(1f), enabled = sectorOf != null && "network" in LocalAccess.current.flags) {
                         openWeb(context, sectorOf?.host.orEmpty()) { vm.message.value = tr("Cannot open the page.") }
                     }
                 }
@@ -235,13 +236,13 @@ fun DetailScreen(vm: AppViewModel, id: String, onBack: () -> Unit, onEdit: () ->
                             }
                         }
                     }
-                    IconAction(Icons.Filled.OpenInBrowser, "Open dish", Modifier.weight(1f), enabled = s.info.dishIp.isNotBlank()) {
+                    IconAction(Icons.Filled.OpenInBrowser, "Open dish", Modifier.weight(1f), enabled = s.info.dishIp.isNotBlank() && "network" in LocalAccess.current.flags) {
                         openWeb(context, s.info.dishIp) { vm.message.value = tr("Cannot open the page.") }
                     }
                 }
             }
 
-            DishFromSectorCard(vm, s, sectors)
+            if ("network" in LocalAccess.current.flags) DishFromSectorCard(vm, s, sectors)
 
             SectionCard("Connection quality") {
                 val acct = remember(s.username, qualityTick) { vm.quality(s.username + ":acct") }
@@ -316,7 +317,12 @@ fun DetailScreen(vm: AppViewModel, id: String, onBack: () -> Unit, onEdit: () ->
                 }
             }
 
+            Feature("reports") {
+            androidx.compose.runtime.DisposableEffect(s.username) { onDispose { vm.clearReport() } }
             SectionCard("Complaint report") {
+                Button({ vm.instantReport(s) }, modifier = Modifier.fillMaxWidth()) { Text("Instant subscriber report") }
+                Text("Uses recent traffic or checks the transmitter and dish when offline.", color = Ui.Muted, fontSize = 12.sp)
+                Text("Technical report", fontWeight = FontWeight.Bold)
                 Text("Measures the real traffic for 2 minutes, checks the line and writes an Arabic report you can send to the subscriber.", color = Ui.Muted, fontSize = 12.sp)
                 Button(
                     modifier = Modifier.fillMaxWidth(),
@@ -343,7 +349,7 @@ fun DetailScreen(vm: AppViewModel, id: String, onBack: () -> Unit, onEdit: () ->
                         }
                     },
                     confirmButton = {
-                        if (!r.running && r.text.isNotBlank()) Row {
+                        if (!r.running && r.text.isNotBlank() && s.info.phone.isNotBlank()) Row {
                             TextButton(onClick = {
                                 try { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/" + whatsappNumber(s.info.phone) + "?text=" + Uri.encode(r.text)))) }
                                 catch (e: Exception) { vm.message.value = tr("No app can open WhatsApp links.") }
@@ -359,6 +365,7 @@ fun DetailScreen(vm: AppViewModel, id: String, onBack: () -> Unit, onEdit: () ->
                 )
             }
 
+            }
             GroupLabel("Speed")
             SectionCard("Speed") {
                 PickerField(
@@ -371,7 +378,8 @@ fun DetailScreen(vm: AppViewModel, id: String, onBack: () -> Unit, onEdit: () ->
                 Text("The connection restarts for a moment after changing the speed.", color = Ui.Muted, fontSize = 12.sp)
             }
 
-            FreeSubCard(vm, s)
+            Feature("free") { FreeSubCard(vm, s) }
+            Feature("billing") {
 
             GroupLabel("Billing")
             SectionCard(tr("Payments %s", today.year)) {
@@ -428,6 +436,7 @@ fun DetailScreen(vm: AppViewModel, id: String, onBack: () -> Unit, onEdit: () ->
                 OutlinedButton(onClick = { extendDialog = true }, modifier = Modifier.fillMaxWidth()) { Text("Extend payment deadline") }
             }
 
+            }
             SectionCard("Stored in the router comment") {
                 Text(
                     s.rawComment.ifBlank { "(empty)" },
@@ -437,7 +446,7 @@ fun DetailScreen(vm: AppViewModel, id: String, onBack: () -> Unit, onEdit: () ->
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                Button(
+                if (canBill) Button(
                     onClick = {
                         vm.setPaid(s, today.year, today.monthValue, true)
                         receiptFor = listOf(today.year to today.monthValue)
@@ -449,7 +458,7 @@ fun DetailScreen(vm: AppViewModel, id: String, onBack: () -> Unit, onEdit: () ->
                     modifier = Modifier.weight(1f)
                 ) { Text(if (s.disabled) "Enable" else "Disable") }
             }
-            OutlinedButton(
+            if (canBill) OutlinedButton(
                 onClick = {
                     val paid = s.info.months.flatMap { (y, m) -> m.filter { it.value }.keys.map { y to it } }
                     val cur = today.year to today.monthValue
@@ -465,9 +474,9 @@ fun DetailScreen(vm: AppViewModel, id: String, onBack: () -> Unit, onEdit: () ->
             ) { Text("Delete subscriber") }
         }
 
-        receiptFor?.let { ReceiptDialog(vm, s, it) { receiptFor = null } }
+        if (canBill) receiptFor?.let { ReceiptDialog(vm, s, it) { receiptFor = null } }
 
-        if (extendDialog) {
+        if (canBill && extendDialog) {
             ChoiceDialog(
                 title = tr("Extend payment deadline"),
                 options = listOf(3, 7, 14, 30, 0),

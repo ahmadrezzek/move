@@ -18,16 +18,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
-import com.ispmanager.app.data.ServerApi
-import com.ispmanager.app.data.Session
-import com.ispmanager.app.data.I18n
-import com.ispmanager.app.data.Lang
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.delay
 import com.ispmanager.app.data.tr
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -36,13 +26,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ispmanager.app.data.AlertEvent
 import com.ispmanager.app.data.eventDetail
-import com.ispmanager.app.data.eventIsBad
+import com.ispmanager.app.data.alertLevel
+import com.ispmanager.app.data.AlertLevel
+import androidx.compose.runtime.setValue
 import com.ispmanager.app.data.eventTitle
 import com.ispmanager.app.data.MonitorPrefs
 
@@ -55,34 +44,10 @@ fun AlertsScreen(vm: AppViewModel, onOpenSector: (String) -> Unit, onOpenSub: (S
     val context = androidx.compose.ui.platform.LocalContext.current
     val security by vm.security.collectAsStateWithLifecycle()
     androidx.compose.runtime.LaunchedEffect(Unit) { vm.loadSecurity() }
-    val ar = I18n.current == Lang.AR
-    var inbox by remember { mutableStateOf(emptyList<String>()) }
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    androidx.compose.runtime.LaunchedEffect(ar, lifecycle) {
-        val session = Session(context)
-        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (true) {
-                val token = session.token ?: break
-                try {
-                    val items = withContext(Dispatchers.IO) { ServerApi.notifications(token) }
-                    if (token != session.token) break
-                    inbox = List(items.length()) { i ->
-                        val item = items.getJSONObject(i)
-                        val text = when (item.getString("action")) {
-                            "notification" -> item.getString("detail")
-                            "account.activate" -> if (ar) "تم تفعيل الحساب" else "Account activated"
-                            "licence.create" -> if (ar) "تم إصدار الترخيص" else "Licence issued"
-                            "licence.extend" -> if (ar) "تم تمديد الترخيص" else "Licence extended"
-                            else -> if (ar) "تم ربط الراوتر" else "Router enrolled"
-                        }
-                        item.getString("at").take(10) + " · " + text
-                    }
-                } catch (_: com.ispmanager.app.data.ServerException) { /* Keep the last visible inbox. */ }
-                delay(30000)
-            }
-        }
-    }
     val alertsOn = MonitorPrefs(context).enabled
+    var filter by androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf(0) }
+    val levels = AlertLevel.entries
+    val filtered = events.filter { filter == 0 || alertLevel(it.kind) == levels[filter - 1] }
 
     val downSectors = sectors.filter { it.isDown }
     val downNums = downSectors.map { it.num }.toSet()
@@ -105,11 +70,6 @@ fun AlertsScreen(vm: AppViewModel, onOpenSector: (String) -> Unit, onOpenSub: (S
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (inbox.isNotEmpty()) {
-                SectionCard(if (ar) "إشعارات المنصة" else "Platform notifications") {
-                    inbox.forEach { Text(it) }
-                }
-            }
             if (!alertsOn) {
                 Surface(color = Ui.WarnBg, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().clickable { onOpenTools() }) {
                     Column(Modifier.padding(14.dp)) {
@@ -219,8 +179,10 @@ fun AlertsScreen(vm: AppViewModel, onOpenSector: (String) -> Unit, onOpenSub: (S
                     fontSize = 13.sp
                 )
             } else {
+                SectionTabs(listOf("All") + levels.map { it.label }, filter) { filter = it }
                 SectionCard {
-                    events.take(40).forEach { e -> EventRow(e) }
+                    if (filtered.isEmpty()) Text("No matching events", color = Ui.Muted)
+                    filtered.take(40).forEach { e -> EventRow(e) }
                 }
             }
         }
@@ -229,15 +191,18 @@ fun AlertsScreen(vm: AppViewModel, onOpenSector: (String) -> Unit, onOpenSub: (S
 
 @Composable
 private fun EventRow(e: AlertEvent) {
-    val color = when {
-        e.kind == "port_rate" -> Ui.Warn
-        eventIsBad(e.kind) -> Ui.Bad
-        else -> Ui.Good
+    val level = alertLevel(e.kind)
+    val color = when (level) {
+        AlertLevel.Warning -> Ui.Warn
+        AlertLevel.Critical -> Ui.Bad
+        AlertLevel.Recovery -> Ui.Good
+        AlertLevel.Info -> Ui.Primary
     }
     Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(ago(e.time), color = Ui.Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 2.dp).fillMaxWidth(0.22f))
         Column {
-            Text(eventTitle(e), color = color, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+            Text(level.label, color = color, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            Text(eventTitle(e), color = Ui.Text, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
             eventDetail(e).let { d -> if (d.isNotBlank()) Text(d, color = Ui.Muted, fontSize = 12.sp) }
         }
     }

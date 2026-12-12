@@ -73,7 +73,8 @@ fun FormScreen(
     var day by remember { mutableStateOf(existing?.info?.day?.toString().orEmpty()) }
     var fee by remember { mutableStateOf(existing?.info?.fee?.let { CommentCodec.fmtFee(it) }.orEmpty()) }
     var discount by remember { mutableStateOf(existing?.info?.discount?.let { CommentCodec.fmtFee(it) }.orEmpty()) }
-    var paid by remember { mutableStateOf(true) }
+    val canBill = "billing" in LocalAccess.current.flags
+    var paid by remember { mutableStateOf(canBill) }
     var enabled by remember { mutableStateOf(existing?.disabled?.not() ?: true) }
     var error by remember { mutableStateOf<String?>(null) }
 
@@ -126,6 +127,7 @@ fun FormScreen(
                 Field(dishMac, { dishMac = it }, "Receiver dish MAC", KeyboardType.Ascii, "Used to find the dish on the sector radio, even when it shows no address.")
             }
             SectionCard("Billing") {
+                if (canBill) {
                 Field(day, { day = it }, "Payment day of the month (1 to 28)", KeyboardType.Number)
                 val pPrice = profiles.firstOrNull { it.name == profile }?.price
                 if (pPrice != null) {
@@ -142,6 +144,7 @@ fun FormScreen(
                         RadioButton(selected = !paid, onClick = { paid = false }, modifier = Modifier.padding(start = 12.dp))
                         Text("Unpaid")
                     }
+                }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Account enabled", Modifier.weight(1f), fontSize = 15.sp)

@@ -64,6 +64,8 @@ import java.util.Locale
 fun DashboardScreen(
     vm: AppViewModel,
     onOpenClients: () -> Unit,
+    onFilteredClients: (Filter) -> Unit,
+    onPayments: () -> Unit,
     onOpenSub: (String) -> Unit,
     onOpenSector: (String) -> Unit,
     onAdd: () -> Unit,
@@ -160,7 +162,7 @@ fun DashboardScreen(
                     // Title + router status
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Column(Modifier.weight(1f)) {
-                            Text("Overview", fontSize = 30.sp, fontWeight = FontWeight.ExtraBold, color = Ui.Text)
+                            Text("Dashboard", fontSize = 25.sp, fontWeight = FontWeight.ExtraBold, color = Ui.Text)
                         }
                         if (connected) {
                             if (routerOk) Pill(tr("● Online"), Ui.Good, Ui.GoodBg)
@@ -195,18 +197,18 @@ fun DashboardScreen(
             // 2 x 2 stat cards.
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                 StatCard("Online now", online.toString(), tr("of %s total", total),
-                    Ui.Good, Ui.GoodBg, Icons.Filled.SignalCellularAlt, Modifier.weight(1f), onOpenClients)
+                    Ui.Good, Ui.GoodBg, Icons.Filled.SignalCellularAlt, Modifier.weight(1f)) { onFilteredClients(Filter.Online) }
                 StatCard("Offline", offline.toString(),
                     if (disabled > 0) tr("%s disabled", disabled) else tr("not connected"),
-                    Ui.Bad, Ui.BadBg, Icons.Filled.TrendingDown, Modifier.weight(1f), onOpenClients)
+                    Ui.Bad, Ui.BadBg, Icons.Filled.TrendingDown, Modifier.weight(1f)) { onFilteredClients(Filter.Offline) }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                 StatCard("Unpaid", unpaid.size.toString(), tr("%s due soon", dueSoon),
-                    Ui.Warn, Ui.WarnBg, Icons.Filled.Warning, Modifier.weight(1f), onOpenClients)
+                    Ui.Warn, Ui.WarnBg, Icons.Filled.Warning, Modifier.weight(1f)) { onFilteredClients(Filter.Unpaid) }
                 StatCard("Collected", "$" + String.format(Locale.US, "%,.0f", collected),
                     tr("of $%s", String.format(Locale.US, "%,.0f", expected)),
                     Ui.Primary, if (Ui.dark) Color(0xFF1A3A80) else Color(0xFFE6EEFF),
-                    Icons.Filled.MonetizationOn, Modifier.weight(1f), onOpenClients)
+                    Icons.Filled.MonetizationOn, Modifier.weight(1f), onPayments)
             }
 
             // Today's sales, and a way into the hotspot.
@@ -218,7 +220,7 @@ fun DashboardScreen(
                 val unit = remember { vm.hotspotUnit() }
                 fun f(d: Double) = com.ispmanager.app.data.CommentCodec.fmtFee(d)
                 SectionCard {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenSales)) {
+                    if ("sales" in LocalAccess.current.flags) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenSales)) {
                         Column(Modifier.weight(1f)) {
                             Text("Today's sales", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                             Text(tr("Hotspot: %s cards, %s", hs.size, f(hs.sumOf { it.amount }) + if (unit.isBlank()) "" else " $unit"), color = Ui.Muted, fontSize = 13.sp)
@@ -229,6 +231,7 @@ fun DashboardScreen(
                 }
             }
 
+            if (connected) Feature("health") { NetworkHealth(vm) }
             // Live WAN graph.
             SectionCard {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -300,7 +303,7 @@ fun DashboardScreen(
                 }
                 if (unpaid.isNotEmpty()) {
                     any = true
-                    AttentionRow(tr("%s subscribers have not paid", unpaid.size), tr("Send a reminder from Payments"), Ui.Warn) { onOpenClients() }
+                    AttentionRow(tr("%s subscribers have not paid", unpaid.size), tr("Send a reminder from Payments"), Ui.Warn) { onPayments() }
                 }
                 almostFull.forEach { s ->
                     any = true

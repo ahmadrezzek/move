@@ -23,8 +23,6 @@ class SectorSecrets(context: Context) {
         EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
     )
 
-    fun clear() { prefs.edit().clear().commit() }
-
     fun get(host: String): SshCreds? {
         val u = prefs.getString("u:$host", null) ?: return null
         return SshCreds(u, prefs.getString("p:$host", "") ?: "", prefs.getInt("port:$host", 22))
