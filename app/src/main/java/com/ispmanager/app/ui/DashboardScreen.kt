@@ -37,6 +37,16 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import com.ispmanager.app.data.DashboardLayout
+import com.ispmanager.app.data.DashCard
+import com.ispmanager.app.data.CardState
+import com.ispmanager.app.data.Port
+import com.ispmanager.app.data.deviceCounts
+import com.ispmanager.app.data.lineUse
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -88,15 +98,43 @@ fun DashboardScreen(
     val owner = LocalLifecycleOwner.current
     val connected = vm.activeConn() != null
 
-    // Live data: a sample every 2 seconds, the client list again every 30 seconds, only while visible.
-    LaunchedEffect(connected) {
+    val flags = LocalAccess.current.flags
+    val routerId by vm.activeId.collectAsStateWithLifecycle()
+    val prefs = LocalContext.current.getSharedPreferences("dashboard_v1", android.content.Context.MODE_PRIVATE)
+    val storeKey = "layout.$routerId"
+    var layout by remember(storeKey) { mutableStateOf(DashboardLayout.decode(prefs.getString(storeKey, "").orEmpty())) }
+    var editing by remember(storeKey) { mutableStateOf(false) }
+    val visible = layout.visible(flags)
+    if (editing) DashboardEditor(layout, flags, { editing = false }) {
+        prefs.edit().putString(storeKey, it.encode()).apply()
+        layout = it
+        editing = false
+    }
+    val watchReady by vm.dashboardWatchReady.collectAsStateWithLifecycle()
+    var links by remember(storeKey) { mutableStateOf<List<Port>?>(null) }
+    var cardCounts by remember(storeKey) { mutableStateOf<Map<CardState,Int>?>(null) }
+    LaunchedEffect(connected, storeKey, DashCard.DEVICES in visible, DashCard.CARDS in visible) {
         if (!connected) return@LaunchedEffect
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            vm.loadDashboard()
+            links = null
+            cardCounts = null
+            while (true) {
+                if (DashCard.DEVICES in visible) links = optionalReading { vm.dashboardPorts() }
+                if (DashCard.CARDS in visible) cardCounts = optionalReading { vm.dashboardCards() }
+                delay(60000)
+            }
+        }
+    }
+
+    // Live data: a sample every 2 seconds, the client list again every 30 seconds, only while visible.
+    LaunchedEffect(connected, storeKey, visible.toSet()) {
+        if (!connected) return@LaunchedEffect
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            vm.loadDashboard(visible)
             var n = 0
             while (true) {
                 delay(2000)
-                vm.tickDashboard()
+                vm.tickDashboard(visible)
                 if (++n % 15 == 0) vm.refreshQuiet()
             }
         }
@@ -106,7 +144,7 @@ fun DashboardScreen(
     val disabled = subs.count { it.disabled }
     val online = subs.count { it.online }
     val offline = subs.count { !it.online && !it.disabled }
-    val active = subs.filter { !it.disabled }
+    val active = subs.filter { !it.disabled && it.info.term == null }
     val today = LocalDate.now()
     val unpaid = active.filter { payStatus(it.info).kind == PayKind.UNPAID }
     val dueSoon = active.count { payStatus(it.info).kind == PayKind.SOON }
@@ -155,6 +193,9 @@ fun DashboardScreen(
                         ) {
                             Text(if (language == Lang.AR) "EN" else "ع", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                         }
+                        if (connected) IconButton(onClick = { editing = true }) {
+                            Icon(Icons.Filled.GridView, contentDescription = tr("Customize dashboard"), tint = Ui.Primary)
+                        }
                         IconButton(onClick = onOpenSettings, modifier = Modifier.size(40.dp)) {
                             Icon(Icons.Filled.Settings, contentDescription = "Settings", tint = Ui.Muted)
                         }
@@ -194,150 +235,212 @@ fun DashboardScreen(
                 }
             }
 
-            // 2 x 2 stat cards.
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                StatCard("Online now", online.toString(), tr("of %s total", total),
-                    Ui.Good, Ui.GoodBg, Icons.Filled.SignalCellularAlt, Modifier.weight(1f)) { onFilteredClients(Filter.Online) }
-                StatCard("Offline", offline.toString(),
-                    if (disabled > 0) tr("%s disabled", disabled) else tr("not connected"),
-                    Ui.Bad, Ui.BadBg, Icons.Filled.TrendingDown, Modifier.weight(1f)) { onFilteredClients(Filter.Offline) }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                StatCard("Unpaid", unpaid.size.toString(), tr("%s due soon", dueSoon),
-                    Ui.Warn, Ui.WarnBg, Icons.Filled.Warning, Modifier.weight(1f)) { onFilteredClients(Filter.Unpaid) }
-                StatCard("Collected", "$" + String.format(Locale.US, "%,.0f", collected),
-                    tr("of $%s", String.format(Locale.US, "%,.0f", expected)),
-                    Ui.Primary, if (Ui.dark) Color(0xFF1A3A80) else Color(0xFFE6EEFF),
-                    Icons.Filled.MonetizationOn, Modifier.weight(1f), onPayments)
-            }
+            if (visible.isEmpty()) Button(onClick = { editing = true }) { Text("Customize dashboard") }
+            visible.forEach { card ->
+                key(card) {
+                    when (card) {
+                        DashCard.CLIENTS -> {
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                                StatCard("Online now", online.toString(), tr("of %s total", total),
+                                    Ui.Good, Ui.GoodBg, Icons.Filled.SignalCellularAlt, Modifier.weight(1f)) { onFilteredClients(Filter.Online) }
+                                StatCard("Offline", offline.toString(),
+                                    if (disabled > 0) tr("%s disabled", disabled) else tr("not connected"),
+                                    Ui.Bad, Ui.BadBg, Icons.Filled.TrendingDown, Modifier.weight(1f)) { onFilteredClients(Filter.Offline) }
+                            }
+                        }
+                        DashCard.WAN -> {
+                            // Live WAN graph.
+                            SectionCard {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text("WAN traffic", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                        Text(
+                                            if (wan != null) tr("Port %s · recent samples", wan) else tr("Looking for the WAN port..."),
+                                            color = Ui.Muted,
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                    val last = wanHistory.lastOrNull()
+                                    Column(horizontalAlignment = Alignment.End) {
+                                        Text("↓ " + (last?.first?.let { formatBps(it) } ?: "—"), color = Ui.Primary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                        Text("↑ " + (last?.second?.let { formatBps(it) } ?: "—"), color = Ui.Orange, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                    }
+                                }
+                                Sparkline(
+                                    down = wanHistory.map { it.first },
+                                    up = wanHistory.map { it.second },
+                                    modifier = Modifier.fillMaxWidth().height(110.dp)
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                                    LegendDot("Download", Ui.Primary)
+                                    LegendDot("Upload", Ui.Orange)
+                                }
+                                val reading = wanHistory.lastOrNull()
+                                lineUse(reading?.first, layout.down)?.let { Meter(tr("Download · %s Mbps", layout.down), it, 90) }
+                                lineUse(reading?.second, layout.up)?.let { Meter(tr("Upload · %s Mbps", layout.up), it, 90) }
+                                if (layout.down == 0 && layout.up == 0) {
+                                    OutlinedButton(onClick = { editing = true }, modifier = Modifier.fillMaxWidth()) { Text("Set line capacity") }
+                                }
+                            }
+                        }
+                        DashCard.BILLING -> {
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                                StatCard("Unpaid", unpaid.size.toString(), tr("%s due soon", dueSoon),
+                                    Ui.Warn, Ui.WarnBg, Icons.Filled.Warning, Modifier.weight(1f)) { onFilteredClients(Filter.Unpaid) }
+                                StatCard("Collected", "$" + String.format(Locale.US, "%,.0f", collected),
+                                    tr("of $%s", String.format(Locale.US, "%,.0f", expected)),
+                                    Ui.Primary, if (Ui.dark) Color(0xFF1A3A80) else Color(0xFFE6EEFF),
+                                    Icons.Filled.MonetizationOn, Modifier.weight(1f), onPayments)
+                            }
+                            val terms = subs.mapNotNull { it.info.term }
+                            if (terms.isNotEmpty()) AttentionRow(tr("Term balances %s",com.ispmanager.app.data.usd(terms.sumOf { it.debt })),
+                                tr("Expired terms %s",terms.count { it.expired(today) }), Ui.Warn, onPayments)
+                            val ended = unpaid.count { it.info.until?.isBefore(today) == true }
+                            if (ended > 0) AttentionRow(tr("Expired grace periods: %s", ended), tr("Review unpaid accounts"), Ui.Warn, onPayments)
+                        }
+                        DashCard.SALES -> {
+                            run {
+                                val todayKey = today.toString()
+                                val todays = salesList.filter { it.date == todayKey }
+                                val hs = todays.filter { it.kind == com.ispmanager.app.data.SaleEntry.HOTSPOT }
+                                val bb = todays.filter { it.kind != com.ispmanager.app.data.SaleEntry.HOTSPOT }
+                                val unit = remember(storeKey) { vm.hotspotUnit() }
+                                fun f(d: Double) = com.ispmanager.app.data.CommentCodec.fmtFee(d)
+                                SectionCard {
+                                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenSales)) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text("Today's sales", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                            Text("Sales recorded on this phone", color = Ui.Muted, fontSize = 12.sp)
+                                            Text(tr("Hotspot: %s cards, %s", hs.size, f(hs.sumOf { it.amount }) + if (unit.isBlank()) "" else " $unit"), color = Ui.Muted, fontSize = 13.sp)
+                                            Text(tr("Broadband: %s payments, $%s", bb.size, f(bb.sumOf { it.amount })), color = Ui.Muted, fontSize = 13.sp)
+                                        }
+                                    }
 
-            // Today's sales, and a way into the hotspot.
-            run {
-                val todayKey = today.toString()
-                val todays = salesList.filter { it.date == todayKey }
-                val hs = todays.filter { it.kind == com.ispmanager.app.data.SaleEntry.HOTSPOT }
-                val bb = todays.filter { it.kind != com.ispmanager.app.data.SaleEntry.HOTSPOT }
-                val unit = remember { vm.hotspotUnit() }
-                fun f(d: Double) = com.ispmanager.app.data.CommentCodec.fmtFee(d)
-                SectionCard {
-                    if ("sales" in LocalAccess.current.flags) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenSales)) {
-                        Column(Modifier.weight(1f)) {
-                            Text("Today's sales", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                            Text(tr("Hotspot: %s cards, %s", hs.size, f(hs.sumOf { it.amount }) + if (unit.isBlank()) "" else " $unit"), color = Ui.Muted, fontSize = 13.sp)
-                            Text(tr("Broadband: %s payments, $%s", bb.size, f(bb.sumOf { it.amount })), color = Ui.Muted, fontSize = 13.sp)
+                                }
+                            }
+                        }
+                        DashCard.DEVICES -> {
+                            SectionCard("Network devices") {
+                                if (watchReady && error == null) {
+                                    DeviceSummary("Sectors", sectors.map { it.status })
+                                    DeviceSummary("Receiver dishes", dishes.map { it.status })
+                                } else Text("Monitoring data unavailable", color = Ui.Muted)
+                                links?.let { ports ->
+                                    DeviceSummary("Enabled interfaces", ports.map { if (it.running) "up" else "down" })
+                                    val stopped = ports.filterNot { it.running }
+                                    if (stopped.isNotEmpty()) Text(tr("No link: %s", stopped.joinToString { it.name }), color = Ui.Warn, fontSize = 13.sp)
+                                } ?: Text("Port data unavailable", color = Ui.Muted)
+                            }
+                        }
+                        DashCard.CARDS -> {
+                            SectionCard("Hotspot card status") {
+                                cardCounts?.let { counts ->
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        SmallValue("New", (counts[CardState.NEW] ?: 0).toString())
+                                        SmallValue("Used", (counts[CardState.USED] ?: 0).toString())
+                                        SmallValue("Expired", (counts[CardState.EXPIRED] ?: 0).toString())
+                                    }
+                                } ?: Text("Card data unavailable", color = Ui.Muted)
+                                OutlinedButton(onClick = onOpenHotspot, modifier = Modifier.fillMaxWidth()) { Text("Open Hotspot") }
+                            }
+                        }
+                        DashCard.HEALTH -> {
+                            NetworkHealth(vm)
+                        }
+                        DashCard.ROUTER -> {
+                            // Router information.
+                            res?.let { r ->
+                                SectionCard {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text(r.identity.ifBlank { r.board.ifBlank { "Router" } }, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                                            Text(
+                                                listOf(r.board, "RouterOS " + r.version).filter { it.isNotBlank() }.joinToString(" · "),
+                                                color = Ui.Muted,
+                                                fontSize = 12.sp
+                                            )
+                                        }
+                                        Pill(tr("up %s", r.uptime), Ui.Off, Ui.OffBg)
+                                    }
+                                    Meter("CPU", r.cpu, 80)
+                                    Meter("Memory", r.memUsedPercent, 90)
+                                    if (r.storageUsedPercent > 0) Meter("Storage", r.storageUsedPercent, 90)
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        r.temperature?.let { SmallValue("Temperature", "$it°C") }
+                                        r.voltage?.let { SmallValue("Voltage", "$it V") }
+                                        if ("broadband" in flags) SmallValue("Subscribers", total.toString())
+                                        if ("network" in flags) SmallValue("Sectors", sectors.size.toString())
+                                    }
+                                }
+                            }
+                        }
+                        DashCard.ATTENTION -> {
+                            // Needs attention.
+                            if (!watchReady || error != null) SectionCard("Needs attention") { Text("Monitoring data unavailable", color = Ui.Muted) }
+                            else SectionCard("Needs attention") {
+                                var any = false
+                                downSectors.forEach { s ->
+                                    any = true
+                                    val affected = subs.count { it.info.sector == s.num }
+                                    AttentionRow(
+                                        tr("%s is not replying", sectorTitle(s.num, s.name)),
+                                        tr("%s subscribers affected", affected), Ui.Bad
+                                    ) { onOpenSector(s.id) }
+                                }
+                                if (lonelyDishes.isNotEmpty()) {
+                                    any = true
+                                    if ("alerts" in flags) AttentionRow(tr("%s dishes are not replying", lonelyDishes.size), tr("Check receiver connectivity"), Ui.Bad, onOpenAlerts)
+                                    else Text(tr("%s dishes are not replying", lonelyDishes.size), color = Ui.Bad)
+                                }
+                                almostFull.forEach { s ->
+                                    any = true
+                                    AttentionRow(tr("%s is almost full", sectorTitle(s.num, s.name)), tr("%s / %s receivers", subs.count { it.info.sector == s.num }, s.max), Ui.Warn) { onOpenSector(s.id) }
+                                }
+                                if (!any) {
+                                    val unknown = sectors.any { !it.isDown && !it.isUp } || dishes.any { !it.isDown && !it.isUp }
+                                    val status = when {
+                                        loading -> "Loading..."
+                                        sectors.isEmpty() && dishes.isEmpty() -> "No devices configured"
+                                        unknown -> "Some devices have unknown status"
+                                        else -> "Everything looks fine."
+                                    }
+                                    Text(status, color = if (status == "Everything looks fine.") Ui.Good else Ui.Muted, fontSize = 14.sp)
+                                }
+                            }
+                        }
+                        DashCard.TOP -> {
+                            // Top users right now.
+                            if (top.isEmpty()) SectionCard("Top users right now") { Text("No current traffic readings", color = Ui.Muted) }
+                            else {
+                                SectionCard("Top users right now") {
+                                    top.forEach { u ->
+                                        Row(
+                                            Modifier.fillMaxWidth().clickable { onOpenSub(u.id) },
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(u.label, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f), maxLines = 1)
+                                            Text("↓ " + formatBps(u.down), color = Ui.Primary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                            Text("   ↑ " + formatBps(u.up), color = Ui.Orange, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        DashCard.ACTIONS -> {
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                                Button(onClick = onAdd, modifier = Modifier.weight(1f).height(50.dp)) {
+                                    Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.size(6.dp))
+                                    Text("Add subscriber")
+                                }
+                                FilledTonalButton(onClick = onOpenClients, modifier = Modifier.weight(1f).height(50.dp)) {
+                                    Icon(Icons.Filled.PeopleAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.size(6.dp))
+                                    Text("All clients")
+                                }
+                            }
                         }
                     }
-                    OutlinedButton(onClick = onOpenHotspot, modifier = Modifier.fillMaxWidth()) { Text("Open Hotspot") }
-                }
-            }
-
-            if (connected) Feature("health") { NetworkHealth(vm) }
-            // Live WAN graph.
-            SectionCard {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("WAN traffic", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                        Text(
-                            if (wan != null) tr("Port %s · last 15 minutes", wan) else tr("Looking for the WAN port..."),
-                            color = Ui.Muted,
-                            fontSize = 12.sp
-                        )
-                    }
-                    val last = wanHistory.lastOrNull()
-                    Column(horizontalAlignment = Alignment.End) {
-                        Text("↓ " + formatBps(last?.first ?: 0L), color = Ui.Primary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                        Text("↑ " + formatBps(last?.second ?: 0L), color = Ui.Orange, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                    }
-                }
-                Sparkline(
-                    down = wanHistory.map { it.first },
-                    up = wanHistory.map { it.second },
-                    modifier = Modifier.fillMaxWidth().height(110.dp)
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    LegendDot("Download", Ui.Primary)
-                    LegendDot("Upload", Ui.Orange)
-                }
-            }
-
-            // Router information.
-            res?.let { r ->
-                SectionCard {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(r.identity.ifBlank { r.board.ifBlank { "Router" } }, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                            Text(
-                                listOf(r.board, "RouterOS " + r.version).filter { it.isNotBlank() }.joinToString(" · "),
-                                color = Ui.Muted,
-                                fontSize = 12.sp
-                            )
-                        }
-                        Pill(tr("up %s", r.uptime), Ui.Off, Ui.OffBg)
-                    }
-                    Meter("CPU", r.cpu, 80)
-                    Meter("Memory", r.memUsedPercent, 90)
-                    if (r.storageUsedPercent > 0) Meter("Storage", r.storageUsedPercent, 90)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        r.temperature?.let { SmallValue("Temperature", "$it°C") }
-                        r.voltage?.let { SmallValue("Voltage", "$it V") }
-                        SmallValue("Subscribers", total.toString())
-                        SmallValue("Sectors", sectors.size.toString())
-                    }
-                }
-            }
-
-            // Needs attention.
-            SectionCard("Needs attention") {
-                var any = false
-                downSectors.forEach { s ->
-                    any = true
-                    val affected = subs.count { it.info.sector == s.num }
-                    AttentionRow(
-                        tr("%s is not replying", sectorTitle(s.num, s.name)),
-                        tr("%s subscribers affected", affected), Ui.Bad
-                    ) { onOpenSector(s.id) }
-                }
-                if (lonelyDishes.isNotEmpty()) {
-                    any = true
-                    AttentionRow(tr("%s dishes are not replying", lonelyDishes.size), tr("The sector itself is up"), Ui.Bad) { onOpenAlerts() }
-                }
-                if (unpaid.isNotEmpty()) {
-                    any = true
-                    AttentionRow(tr("%s subscribers have not paid", unpaid.size), tr("Send a reminder from Payments"), Ui.Warn) { onPayments() }
-                }
-                almostFull.forEach { s ->
-                    any = true
-                    AttentionRow(tr("%s is almost full", sectorTitle(s.num, s.name)), tr("%s / %s receivers", subs.count { it.info.sector == s.num }, s.max), Ui.Warn) { onOpenSector(s.id) }
-                }
-                if (!any) Text(if (loading) "Loading..." else "Everything looks fine.", color = Ui.Good, fontSize = 14.sp)
-            }
-
-            // Top users right now.
-            if (top.isNotEmpty()) {
-                SectionCard("Top users right now") {
-                    top.forEach { u ->
-                        Row(
-                            Modifier.fillMaxWidth().clickable { onOpenSub(u.id) },
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(u.label, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f), maxLines = 1)
-                            Text("↓ " + formatBps(u.down), color = Ui.Primary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                            Text("   ↑ " + formatBps(u.up), color = Ui.Orange, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                Button(onClick = onAdd, modifier = Modifier.weight(1f).height(50.dp)) {
-                    Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.size(6.dp))
-                    Text("Add subscriber")
-                }
-                FilledTonalButton(onClick = onOpenClients, modifier = Modifier.weight(1f).height(50.dp)) {
-                    Icon(Icons.Filled.PeopleAlt, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.size(6.dp))
-                    Text("All clients")
                 }
             }
             } // end inner Column
@@ -424,5 +527,23 @@ private fun AttentionRow(title: String, sub: String, color: Color, onClick: () -
             Text(sub, color = Ui.Muted, fontSize = 12.sp)
         }
         Icon(Icons.Filled.GridView, contentDescription = null, tint = color, modifier = Modifier.size(16.dp))
+    }
+}
+
+private suspend fun <T> optionalReading(read: suspend () -> T?): T? = try { read() }
+catch (e: kotlinx.coroutines.CancellationException) { throw e }
+catch (_: Exception) { null }
+
+@Composable
+private fun DeviceSummary(title: String, states: List<String>) {
+    val counts = deviceCounts(states)
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(title, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+        if (states.isEmpty()) Text("No devices configured", color = Ui.Muted, fontSize = 12.sp)
+        else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(tr("Up %s", counts.up), color = Ui.Good, fontSize = 12.sp)
+            Text(tr("Down %s", counts.down), color = if (counts.down > 0) Ui.Bad else Ui.Muted, fontSize = 12.sp)
+            Text(tr("Unknown %s", counts.unknown), color = Ui.Muted, fontSize = 12.sp)
+        }
     }
 }

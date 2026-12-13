@@ -1,6 +1,13 @@
 import { randomUUID } from 'node:crypto';
 
+export const additions = {
+  localDns:'توجيه DNS المحلي',whatsapp:'استثناء واتساب',pubg:'استثناء ببجي',testSpeed:'استثناء قياس السرعة',testBlock:'حظر قياس السرعة',
+  family:'الحماية العائلية',antiShare:'منع مشاركة الهوتسبوت',queueOrder:'ترتيب طوابير الهوتسبوت'
+};
+const finance = { ledgerCloud:'مزامنة السجل المالي واستعادته', ledgerCorrect:'عكس الحركات المالية', routerExpiry:'جدولة انتهاء الاشتراك على الراوتر' };
 export const features = {
+  ...finance,
+  ...additions,
   broadband:'مشتركو البرودباند والسرعات', hotspot:'الهوتسبوت والبطاقات', billing:'الدفعات',
   sales:'تقارير المبيعات', network:'القطاعات والمستقبلات', reports:'تقارير المشتركين',
   health:'مؤشرات جودة الشبكة', alerts:'شاشة الإشعارات', vpn:'الدخول الخارجي VPN',
@@ -18,6 +25,28 @@ export function initPlans(db) {
   seed.run('trial','الفترة التجريبية',5,0,JSON.stringify(all));
   seed.run('paid','الاشتراك الأساسي',30,0,JSON.stringify(all));
   seed.run('global','الإتاحة العامة',0,0,JSON.stringify(all));
+  // Seed once on upgrades. Never grant new features to custom plans implicitly.
+  db.exec('CREATE TABLE IF NOT EXISTS feature_versions(version INTEGER PRIMARY KEY)');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if(db.prepare('INSERT OR IGNORE INTO feature_versions VALUES(43)').run().changes) {
+      for(const row of db.prepare("SELECT id,flags FROM feature_plans WHERE id IN ('global','trial','paid')").all()) {
+        const flags = JSON.parse(row.flags);
+        const keys = Object.keys(additions);
+        const standard = all.filter(k=>!keys.includes(k) && !(k in finance)).every(k=>flags.includes(k));
+        if(row.id==='global' || standard) db.prepare('UPDATE feature_plans SET flags=? WHERE id=?')
+          .run(JSON.stringify([...new Set([...flags,...keys])]),row.id);
+      }
+    }
+    if(db.prepare('INSERT OR IGNORE INTO feature_versions VALUES(50)').run().changes) {
+      for(const row of db.prepare("SELECT id,flags FROM feature_plans WHERE id IN ('global','trial','paid')").all()) {
+        const flags=JSON.parse(row.flags);
+        if(all.filter(k=>!(k in finance)).every(k=>flags.includes(k)))
+          db.prepare('UPDATE feature_plans SET flags=?, revision=revision+1 WHERE id=?').run(JSON.stringify(all),row.id);
+      }
+    }
+    db.exec('COMMIT');
+  } catch(e) {db.exec('ROLLBACK');throw e;}
 }
 const unpack = p => ({...p,flags:JSON.parse(p.flags)});
 export function plans(db) {

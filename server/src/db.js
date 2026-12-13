@@ -1,9 +1,18 @@
+import {initLedger} from './ledger.js';
+import {initHealth} from './health.js';
 import { initPlans } from './plans.js';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 const SCHEMA = `
+CREATE TABLE IF NOT EXISTS device_files (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, router_id INTEGER NOT NULL REFERENCES routers(id) ON DELETE CASCADE,
+ serial TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, source TEXT NOT NULL, created TEXT NOT NULL,
+ digest TEXT NOT NULL, size INTEGER NOT NULL, payload TEXT NOT NULL, reason TEXT NOT NULL, UNIQUE(router_id,digest,source,kind)
+);
+CREATE VIEW IF NOT EXISTS snapshots AS SELECT id,router_id,name,created,reason,digest,payload FROM device_files WHERE kind='rsc';
+CREATE TABLE IF NOT EXISTS deleted_devices(token_hash TEXT PRIMARY KEY, deleted_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS accounts (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   email TEXT NOT NULL UNIQUE,
@@ -162,7 +171,11 @@ export function openDb(path) {
   const db = new DatabaseSync(path);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA);
+  db.exec("CREATE INDEX IF NOT EXISTS audit_account_page ON audit(account_id,id)");
+  importClientHistory(db);
   initPlans(db);
+  initLedger(db);
+  initHealth(db);
   // Databases created before these columns existed get them added in place.
   const cols = db.prepare('PRAGMA table_info(accounts)').all().map((c) => c.name);
   if (!cols.includes('full_name')) db.exec('ALTER TABLE accounts ADD COLUMN full_name TEXT');
@@ -198,6 +211,8 @@ export function openDb(path) {
     `);
   }
   const rcols = db.prepare('PRAGMA table_info(routers)').all().map((c) => c.name);
+  if (!rcols.includes("api_fingerprint")) db.exec("ALTER TABLE routers ADD COLUMN api_fingerprint TEXT");
+  if (!rcols.includes('backup_checked_at')) db.exec('ALTER TABLE routers ADD COLUMN backup_checked_at TEXT');
   if (!rcols.includes('serial')) db.exec('ALTER TABLE routers ADD COLUMN serial TEXT');
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS routers_serial ON routers(serial)');
   // Long-term router token (hashed), issued at enrollment; the router uses it for heartbeats after the enroll token expires.
@@ -207,6 +222,9 @@ export function openDb(path) {
   // Phone VPN peers: on_hub = the phone's peer is on the hub now; access_sig = the router addresses its
   // firewall rules were last written for. Rows from before these columns existed are on the hub.
   const vcols = db.prepare('PRAGMA table_info(vpn_peers)').all().map((c) => c.name);
+  if (!vcols.includes("secret_enc")) db.exec("ALTER TABLE vpn_peers ADD COLUMN secret_enc TEXT");
+  if (!vcols.includes("device_id")) db.exec("ALTER TABLE vpn_peers ADD COLUMN device_id INTEGER");
+  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS managed_device ON vpn_peers(device_id) WHERE secret_enc IS NOT NULL");
   if (!vcols.includes('on_hub')) db.exec('ALTER TABLE vpn_peers ADD COLUMN on_hub INTEGER NOT NULL DEFAULT 1');
   if (!vcols.includes('access_sig')) db.exec('ALTER TABLE vpn_peers ADD COLUMN access_sig TEXT');
   const mcols = db.prepare('PRAGMA table_info(metrics)').all().map((c) => c.name);
@@ -215,4 +233,23 @@ export function openDb(path) {
   if (!mcols.includes('mem_total_kb')) db.exec('ALTER TABLE metrics ADD COLUMN mem_total_kb INTEGER');
   db.exec('CREATE INDEX IF NOT EXISTS metrics_router_latest ON metrics(router_id, id)');
   return db;
+}
+
+// Keep the donor table intact for rollback. Do not publish free-form legacy labels.
+export function importClientHistory(db) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='client_actions'").get()) return;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.exec(`CREATE TABLE IF NOT EXISTS history_imports (source TEXT PRIMARY KEY)`);
+    if (db.prepare("INSERT OR IGNORE INTO history_imports VALUES('client_actions')").run().changes) {
+      const remember = db.prepare('INSERT OR IGNORE INTO app_events(account_id,event_id) VALUES (?,?)');
+      const insert = db.prepare("INSERT INTO audit(account_id,at,actor,action,detail) VALUES (?,?,'app',?,?)");
+      for (const row of db.prepare('SELECT account_id,event_id,at,action FROM client_actions ORDER BY id').iterate()) {
+        if (!remember.run(row.account_id,row.event_id).changes) continue;
+        const action = /^[a-z0-9._-]{1,60}$/.test(row.action) ? row.action : 'legacy';
+        insert.run(row.account_id,row.at,'app.'+action,action);
+      }
+    }
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
 }

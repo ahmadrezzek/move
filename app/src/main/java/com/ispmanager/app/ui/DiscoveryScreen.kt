@@ -57,15 +57,6 @@ fun DiscoveryScreen(vm: AppViewModel, onOpenSub: (String) -> Unit) {
     }
 }
 
-private fun openWeb(context: android.content.Context, ip: String, ports: List<Int>) {
-    val scheme = if (80 !in ports && 443 in ports) "https" else "http"
-    try {
-        context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse("$scheme://$ip")))
-    } catch (e: Exception) {
-        // No browser installed.
-    }
-}
-
 private fun linkedTo(subs: List<Subscriber>, ip: String, macs: List<String>): Subscriber? =
     subs.firstOrNull { s ->
         (s.info.dishMac.isNotBlank() && macs.any { it.equals(s.info.dishMac, true) }) ||
@@ -114,7 +105,7 @@ private fun RouterDiscovery(vm: AppViewModel, onOpenSub: (String) -> Unit) {
     var q by remember { mutableStateOf("") }
     var linking by remember { mutableStateOf<RouterDevice?>(null) }
     val wan by vm.routerWan.collectAsStateWithLifecycle()
-    val context = androidx.compose.ui.platform.LocalContext.current
+    val devicePage = rememberDevicePage(vm)
 
     LaunchedEffect(Unit) { if (!loaded) vm.loadRouterDevices() }
 
@@ -173,7 +164,7 @@ private fun RouterDiscovery(vm: AppViewModel, onOpenSub: (String) -> Unit) {
                     Button(onClick = { linking = d }, enabled = !loading, modifier = Modifier.fillMaxWidth()) { Text("Link to subscriber") }
                 }
                 OutlinedButton(onClick = { vm.saveBinding(null, d.ip, d.mac, d.host.ifBlank { tr("Added from Discover") }) }, enabled = !loading, modifier = Modifier.fillMaxWidth()) { Text("Skip the hotspot login") }
-                OutlinedButton(onClick = { openWeb(context, d.ip, listOf(80)) }, modifier = Modifier.fillMaxWidth()) { Text("Open web page") }
+                OutlinedButton(onClick = { devicePage(d.ip) }, modifier = Modifier.fillMaxWidth()) { Text("Open web page") }
             }
         }
     }
@@ -222,7 +213,7 @@ private fun LanDiscovery(vm: AppViewModel, onOpenSub: (String) -> Unit) {
     var linking by remember { mutableStateOf<Pair<LanHost, DishIdentity>?>(null) }
     var showAll by remember { mutableStateOf(false) }
     var kindFilter by remember { mutableStateOf<RadioKind?>(null) }
-    val context = androidx.compose.ui.platform.LocalContext.current
+    val devicePage = rememberDevicePage(vm)
 
     val radios = hosts.filter { it.looksLikeRadio }
     val ubnt = radios.filter { it.kind == RadioKind.UBIQUITI }
@@ -313,7 +304,7 @@ private fun LanDiscovery(vm: AppViewModel, onOpenSub: (String) -> Unit) {
                     }
                 }
                 if (h.ports.isNotEmpty()) {
-                    OutlinedButton(onClick = { openWeb(context, h.ip, h.ports) }, modifier = Modifier.fillMaxWidth()) { Text("Open web page") }
+                    OutlinedButton(enabled = !vm.external, onClick = { devicePage(if (80 !in h.ports && 443 in h.ports) "https://" + h.ip else h.ip) }, modifier = Modifier.fillMaxWidth()) { Text("Open web page") }
                 }
             }
         }

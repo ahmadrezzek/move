@@ -16,26 +16,26 @@ class EventLog(context: Context) {
             (0 until arr.length()).map {
                 val o = arr.getJSONObject(it)
                 val a = o.optJSONArray("a") ?: JSONArray()
-                AlertEvent(o.getLong("t"), o.optString("k"), (0 until a.length()).map { i -> a.optString(i) })
+                AlertEvent(o.getLong("t"), o.optString("k"), (0 until a.length()).map { i -> a.optString(i) }, o.optLong("duration", -1L).takeIf { it >= 0 })
             }
         } catch (e: Exception) {
             emptyList()
         }
     }
 
-    @Synchronized
-    fun add(events: List<AlertEvent>) {
-        if (events.isEmpty()) return
+    private companion object { val lock = Any() }
+
+    fun add(events: List<AlertEvent>) = synchronized(lock) {
+        if (events.isEmpty()) return@synchronized
         val merged = (events + all()).take(200)
         val arr = JSONArray()
         merged.forEach {
-            arr.put(JSONObject().put("t", it.time).put("k", it.kind).put("a", JSONArray(it.args)))
+            arr.put(JSONObject().put("t", it.time).put("k", it.kind).put("a", JSONArray(it.args)).put("duration", it.durationMs))
         }
         prefs.edit().putString("events", arr.toString()).apply()
     }
 
-    @Synchronized
-    fun clear() {
+    fun clear() = synchronized(lock) {
         prefs.edit().remove("events").apply()
     }
 }

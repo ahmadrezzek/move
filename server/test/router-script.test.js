@@ -254,6 +254,34 @@ describe('enrollment and heartbeat over HTTP', () => {
     assert.equal(row.mem_free_kb, null);
   });
 
+  test('health setup, upload, expiry and access isolation',async()=>{
+    const path='/routers/'+routerId+'/health/';
+    const client={Authorization:'Bearer '+clientToken};
+    const read=()=>call('GET',path+'history',undefined,client);
+    const start=target=>call('POST',path+'start',{serial:'SCRIPTSN01',target},client);
+    assert.equal((await start('bad"; :error "x')).status,400);
+    const config=await start('test.example.org');
+    assert.equal(config.status,200,config.text);
+    const source=config.body.source;
+    assert.match(source,/check-certificate=yes/);
+    assert.ok(!source.includes(globalThis.routerToken));
+    const probe={Authorization:'Bearer '+source.match(/Bearer ([A-Za-z0-9_-]+),/)[1]};
+    const post=(sample,headers=probe)=>call('POST',path+'sample',{sample},headers);
+    const good='4,3,60000;4,0,0;0,0,0;4,4,40000';
+    assert.equal((await call('GET',path+'history',undefined,probe)).status,401);
+    assert.equal((await call('GET','/owner/api/routers/'+routerId+'/health',undefined,client)).status,401);
+    assert.equal((await post(good,client)).status,401);
+    assert.equal((await post('4,2,0;1,2,1;4,1,1;4,1,1')).status,400);
+    assert.ok((await read()).body.pending);
+    assert.equal((await post(good)).body.stored,true);
+    const h=(await read()).body;
+    assert.ok(h.enabled && !h.pending);
+    assert.deepEqual(h.rows[0].values,[{ms:20,loss:25},{ms:null,loss:100},null,{ms:10,loss:0}]);
+    assert.equal(h.daily.length,3);
+    assert.equal((await call('POST',path+'stop',{},client)).status,200);
+    assert.equal((await post(good)).status,401);
+    assert.equal((await read()).body.count,1);
+  });
   test('a fresh script run (new key pair) replaces the old hub peer instead of being rejected', async () => {
     assert.ok(wg.peers.has('PUBKEYROUTER0000000000000000000000000001='), 'old peer present before re-enroll');
 

@@ -45,6 +45,7 @@ before(async () => {
     .run(mine, nowIso(), new Date(Date.now() + 10 * 86_400_000).toISOString(), nowIso());
   const routerId = Number(db.prepare("INSERT INTO routers (account_id, name, serial, tunnel_index, tunnel_ip, created_at, last_seen) VALUES (?, 'Tower', 'WEBSERIAL01', 2, '10.99.0.2', ?, NULL)")
     .run(mine, nowIso()).lastInsertRowid);
+  db.prepare("INSERT INTO router_backups(router_id,kind,reason,full_hash,size,stored_size,created_at) VALUES(?,'rsc','first','hiddenhash',600,200,?)").run(routerId,nowIso());
   db.prepare('INSERT INTO metrics (router_id, at, online, cpu, mem_free_kb, mem_total_kb) VALUES (?, ?, 1, 9, 400, 1000)').run(routerId, nowIso());
   server = createApp(db, cfg, new NoneAdapter());
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -61,6 +62,8 @@ describe('landing page', () => {
     assert.match(r.text, /href="https:\/\/downloads\.example\.com\/aramtek\.apk"/);
     assert.match(r.text, /href="https:\/\/wa\.me\/963933111222"/);
     assert.match(r.text, /ميزات التطبيق/);
+    assert.doesNotMatch(r.text,/href="\/login"/);
+    assert.match(r.text,/WireGuard/);
     assert.doesNotMatch(r.text, /\{\{/, 'no unfilled placeholders');
   });
 
@@ -134,6 +137,9 @@ describe('client dashboard', () => {
     assert.equal(r.body.routers[0].online, false);
     // The website dashboard shows the same CPU/memory health the app and owner panel see.
     assert.equal(r.body.routers[0].cpu, 9);
+    assert.equal(r.body.routers[0].archives[0].bytes,200);
+    assert.ok(r.body.permissions.some(p=>p.key==="backups"));
+    assert.doesNotMatch(r.text,/hiddenhash/);
     assert.equal(r.body.routers[0].mem_free_kb, 400);
     assert.equal(r.body.live, false, 'no live data while the router is offline');
     assert.ok(!JSON.stringify(r.body).includes('Secret Net'), 'no other account data');

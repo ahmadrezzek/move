@@ -41,7 +41,8 @@ data class PayInfo(
     /** MAC address of the dish. Some dishes show no address on the sector radio, so the MAC is the reliable key. */
     val dishMac: String = "",
     /** A fixed amount taken off the monthly fee for this subscriber (not a percentage). */
-    val discount: Double? = null
+    val discount: Double? = null,
+    val term: Term? = null
 ) {
     /** The fee after the discount. This is what the subscriber pays. */
     val net: Double? get() = fee?.let { (it - (discount ?: 0.0)).coerceAtLeast(0.0) }
@@ -75,6 +76,11 @@ enum class PayKind { PAID, SOON, UNPAID }
 data class PayStatus(val kind: PayKind, val label: String)
 
 fun payStatus(info: PayInfo, today: LocalDate = LocalDate.now()): PayStatus {
+    info.term?.let {
+        if (it.debt > 0) return PayStatus(PayKind.UNPAID, tr("Balance %s", usd(it.debt)))
+        if (it.expired(today)) return PayStatus(PayKind.SOON, tr("Term expired"))
+        return PayStatus(PayKind.PAID, tr("Through %s", it.end))
+    }
     if (info.isPaid(today.year, today.monthValue) == true) {
         return PayStatus(PayKind.PAID, "Paid")
     }
@@ -180,7 +186,7 @@ data class RouterFile(val name: String, val sizeBytes: Long, val created: String
  * One thing the monitor saw. It keeps the kind and the raw values, not a sentence, so the
  * text can be shown in whichever language is selected (see EventText.kt).
  */
-data class AlertEvent(val time: Long, val kind: String, val args: List<String>)
+data class AlertEvent(val time: Long, val kind: String, val args: List<String>, val durationMs: Long? = null)
 
 fun formatBps(bps: Long): String = when {
     bps >= 1_000_000_000L -> String.format(Locale.US, "%.2f Gbps", bps / 1e9)

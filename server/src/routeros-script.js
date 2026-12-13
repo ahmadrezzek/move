@@ -131,6 +131,7 @@ export function buildEnrollScript({ routerId, enrollToken, serverPublicKey, endp
     ':if ([:len [find name="aramtek-heartbeat"]] > 0) do={remove [find name="aramtek-heartbeat"]}',
     ':if ([:len [find name="aramtek-backup"]] > 0) do={remove [find name="aramtek-backup"]}',
     ':if ([:len [find name="aramtek-daily"]] > 0) do={remove [find name="aramtek-daily"]}',
+    ':if ([:len [find name="aramtek-backup-bin"]] > 0) do={remove [find name="aramtek-backup-bin"]}',
     '/ip address',
     ':if ([:len [find interface="wg-isp"]] > 0) do={remove [find interface="wg-isp"]}',
     '/interface wireguard peers',

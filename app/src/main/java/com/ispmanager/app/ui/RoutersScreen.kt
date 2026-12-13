@@ -89,7 +89,7 @@ fun RoutersScreen(onBack: () -> Unit, onAdd: () -> Unit, onScript: (Int) -> Unit
             list != null && list.isEmpty() -> Text(tr("No routers yet. Add one by its serial."))
             list != null -> list.forEach { RouterCard(it, onScript) }
         }
-        Button(onClick = onAdd, modifier = Modifier.fillMaxWidth()) { Text(tr("Add router by serial")) }
+        if (list?.isEmpty() == true) Button(onClick = onAdd, modifier = Modifier.fillMaxWidth()) { Text(tr("Add router by serial")) }
         OutlinedButton(onClick = { reload++ }, modifier = Modifier.fillMaxWidth()) { Text(tr("Refresh")) }
         OutlinedButton(onClick = onBack, modifier = Modifier.fillMaxWidth()) { Text(tr("Back")) }
     }

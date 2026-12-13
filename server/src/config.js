@@ -56,6 +56,7 @@ export function loadConfig(env = process.env, overrides = {}) {
     wgServerAddress: env.WG_SERVER_ADDRESS || '10.99.0.1',
     // How peers are added on the MikroTik in front of the server: "none" (development) or "routeros".
     wgAdapter: env.WG_ADAPTER || 'none',
+    routerLans: JSON.parse(env.ROUTER_LANS || "{}"),
     wgRouterosUrl: env.WG_ROUTEROS_URL || 'https://192.168.10.1:8443',
     wgRouterosUser: env.WG_ROUTEROS_USER || '',
     wgRouterosPassword: env.WG_ROUTEROS_PASSWORD || '',
@@ -95,6 +96,7 @@ export function loadConfig(env = process.env, overrides = {}) {
     loginPerMinute: num(env.LOGIN_PER_MINUTE, 10),
     ...overrides,
   };
+  if (cfg.wgAdapter === 'linux') cfg.wgFirewall = true;
   if (!cfg.masterKey) {
     if (env.NODE_ENV === 'production') throw new Error('MASTER_KEY is required in production');
     cfg.masterKey = devKey();

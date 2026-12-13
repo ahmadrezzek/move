@@ -26,28 +26,39 @@ export class LinuxAdapter {
     return [router.tunnel_ip + '/32', this.lans.get(router.serial)].filter(Boolean);
   }
 
-  async addPeer({ publicKey, tunnelIp, serial, router }) {
+  async addPeer({ publicKey, tunnelIp, serial, router, phone = false }) {
     if (!isIPv4(tunnelIp) || !/^[A-Za-z0-9+/]{43}=$/.test(publicKey)) throw new Error('invalid peer');
     const routes = this.routes({ tunnel_ip: tunnelIp, serial });
     const run = (bin, args) => this.run(bin, args, { timeout: 8000 });
-    if (router) {
-      const targets = this.routes(router);
-      if (!isIPv4(router.tunnel_ip)) throw new Error('invalid destination');
-      // Replace the per-source chain before allowing a reused address back onto the hub.
-      const chain = 'ISP_' + tunnelIp.replaceAll('.', '_');
-      await run('iptables', ['-w', '-C', 'FORWARD', '-i', this.iface, '-j', 'ISP_FORWARD']);
-      await run('iptables', ['-w', '-C', 'ISP_FORWARD', '-j', 'DROP']);
-      try { await run('iptables', ['-w', '-N', chain]); }
-      catch { await run('iptables', ['-w', '-F', chain]); }
-      for (const target of targets) {
-        await run('iptables', ['-w', '-A', chain, '-o', this.iface, '-d', target, '-j', 'ACCEPT']);
-      }
-      await run('iptables', ['-w', '-A', chain, '-j', 'DROP']);
-      const jump = ['ISP_FORWARD', '-s', tunnelIp + '/32', '-j', chain];
-      try { await run('iptables', ['-w', '-C', ...jump]); }
-      catch { await run('iptables', ['-w', '-I', ...jump]); }
+    if (router || phone) {
+      // Reset stale access before reusing an address. The main server later supplies
+      // only its account's router /32 addresses through setAccess.
+      if (router && !isIPv4(router.tunnel_ip)) throw new Error('invalid destination');
+      await this.applyTargets(tunnelIp, router ? this.routes(router) : []);
     }
     await run('wg', ['set', this.iface, 'peer', publicKey, 'allowed-ips', routes.join(',')]);
+  }
+
+  async setAccess({from, to}) {
+    if (!Array.isArray(to) || !to.every(ip=>isIPv4(ip))) throw new Error('invalid destination');
+    await this.applyTargets(from, to.map(ip=>ip+'/32'));
+  }
+
+  async applyTargets(tunnelIp, targets) {
+    if (!isIPv4(tunnelIp)) throw new Error('invalid source');
+    const run = (bin, args) => this.run(bin, args, { timeout: 8000 });
+    const chain = 'ISP_' + tunnelIp.replaceAll('.', '_');
+    await run('iptables', ['-w', '-C', 'FORWARD', '-i', this.iface, '-j', 'ISP_FORWARD']);
+    await run('iptables', ['-w', '-C', 'ISP_FORWARD', '-j', 'DROP']);
+    try { await run('iptables', ['-w', '-N', chain]); }
+    catch { await run('iptables', ['-w', '-F', chain]); }
+    for (const target of targets) {
+      await run('iptables', ['-w', '-A', chain, '-o', this.iface, '-d', target, '-j', 'ACCEPT']);
+    }
+    await run('iptables', ['-w', '-A', chain, '-j', 'DROP']);
+    const jump = ['ISP_FORWARD', '-s', tunnelIp + '/32', '-j', chain];
+    try { await run('iptables', ['-w', '-C', ...jump]); }
+    catch { await run('iptables', ['-w', '-I', ...jump]); }
   }
 
   async removePeer({ publicKey }) {

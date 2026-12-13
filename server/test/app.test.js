@@ -210,6 +210,18 @@ describe('routers', () => {
     routerId = r.body.id;
   });
 
+  test('encrypted ledger requires a device token and restores rows to another authorised phone',async()=>{
+    const path='/routers/'+routerId+'/ledger';
+    const serial='RTR000001A', book='c0912911-1315-4f34-9527-b33104c1ff80';
+    const rows=[['707a94fb-70d1-476e-a40c-1852bb6b8c0c','2026-12-13','2027-01-12',1800,450,300]];
+    assert.equal((await client.post(path,{serial,after:0})).status,401);
+    const put=await client.post(path,{serial,book,pos:0,rows},client.auth(tok));
+    assert.equal(put.body.accepted,1,JSON.stringify(put));
+    const second=await login('rt@example.com','password123','rt-second');
+    const read=await client.post(path,{serial,restore:book,offset:0},client.auth(second));
+    assert.deepEqual(read.body.rows,rows);
+  });
+
   test('the same serial cannot be added twice', async () => {
     const r = await client.post('/routers', { serial: 'RTR000001A', name: 'again' }, client.auth(tok));
     assert.equal(r.status, 409);

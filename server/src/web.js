@@ -1,8 +1,11 @@
+import { send, readJson, cookieValue, fail } from './http.js';
+import { features, policy } from './plans.js';
+import { accountRouters } from './account-file.js';
 /**
  * Public website: landing page, one login page for both roles, and the client dashboard.
  *   - The owner signs in with password + authenticator code and is sent to /owner.
  *   - A client signs in with email + password and is sent to /dashboard, which shows its own network.
- * Client pages are read-only. Subscriber passwords are never on the server, so they never appear here.
+ * Client pages are read-only. Encrypted backup contents are never returned by the dashboard.
  */
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -25,31 +28,6 @@ const htmlHeaders = () => ({
   'Referrer-Policy': 'strict-origin-when-cross-origin',
   'Cache-Control': 'no-cache',
 });
-
-function send(res, status, body, headers = {}) {
-  const payload = JSON.stringify(body);
-  res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), 'Cache-Control': 'no-store', ...headers });
-  res.end(payload);
-}
-const fail = (res, status, msg) => send(res, status, { error: msg });
-
-function readJson(req, maxBytes = 65536) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let total = 0;
-    req.on('data', (c) => { total += c.length; if (total > maxBytes) reject(new Error('body too large')); else chunks.push(c); });
-    req.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString() || '{}')); } catch { resolve({}); } });
-    req.on('error', reject);
-  });
-}
-
-function cookieValue(req, name) {
-  for (const part of (req.headers.cookie ?? '').split(';')) {
-    const [k, ...v] = part.trim().split('=');
-    if (k === name) return v.join('=');
-  }
-  return null;
-}
 
 /** Public links from config, worded in the page's language. Only https links are shown. */
 function siteLinks(cfg, releases, lang = DEFAULT_LANG) {
@@ -124,19 +102,17 @@ export function createWebRoutes(db, cfg, ownerRoutes, releases) {
     const now = Date.now();
     const licences = db.prepare('SELECT id, serial, plan, status, expires_at FROM licences WHERE account_id = ? ORDER BY id').all(acc.id)
       .map((l) => ({ ...l, active: l.status === 'active' && Date.parse(l.expires_at) > now }));
-    const limit = cfg.onlineSeconds * 1000;
-    const routers = db.prepare(`
-      SELECT id, name, serial, tunnel_ip, enrolled_at, last_seen, latency_ms,
-             (SELECT cpu FROM metrics m WHERE m.router_id = routers.id ORDER BY m.id DESC LIMIT 1) AS cpu,
-             (SELECT mem_free_kb FROM metrics m WHERE m.router_id = routers.id ORDER BY m.id DESC LIMIT 1) AS mem_free_kb,
-             (SELECT mem_total_kb FROM metrics m WHERE m.router_id = routers.id ORDER BY m.id DESC LIMIT 1) AS mem_total_kb
-      FROM routers WHERE account_id = ? ORDER BY id
-    `).all(acc.id)
-      .map((r) => ({ ...r, online: !!r.last_seen && now - Date.parse(r.last_seen) < limit }));
+    const current = policy(db,acc.id);
+    const routers = accountRouters(db,acc.id,cfg.onlineSeconds);
+    if (!current.allowed.includes('backups')) {
+      for (const r of routers) { delete r.archives; delete r.backup_checked_at; }
+    }
     const activity = db.prepare('SELECT at, actor, action, detail FROM audit WHERE account_id = ? ORDER BY id DESC LIMIT 30').all(acc.id);
     send(res, 200, {
       account: { full_name: acc.full_name, network_name: acc.network_name, email: acc.email, phone: acc.phone },
       licences,
+      plan: current.name,
+      permissions: current.allowed.map(key => ({ key, label:features[key] })),
       routers,
       live: routers.some((r) => r.online),
       activity,

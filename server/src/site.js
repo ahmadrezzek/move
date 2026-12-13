@@ -61,12 +61,12 @@ function footer(lang) {
 
 /**
  * The full page. `body` is already-rendered HTML. `variant`:
- *   "site"  – public page: navigation, sign-up and sign-in buttons, legal footer
+ *   "site"  – public page: navigation, sign-up button, legal footer
  *   "plain" – sign-in, sign-up: brand and language switch only
  */
 export function buildPage({ lang, path, title, description, body, variant = 'site', narrow = '', robots = false, script = '', actions = '' }) {
   const buttons = variant === 'site'
-    ? `<a class="btn ghost" href="/signup">${esc(t(lang, 'nav.signup'))}</a><a class="btn ghost" href="/login">${esc(t(lang, 'nav.login'))}</a>`
+    ? `<a class="btn ghost" href="/signup">${esc(t(lang, 'nav.signup'))}</a>`
     : '';
   return `<!doctype html>
 <html lang="${lang}" dir="${DIR[lang]}">

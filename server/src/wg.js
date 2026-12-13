@@ -1,4 +1,5 @@
 // Adds and removes WireGuard peers on the MikroTik that sits in front of the server.
+import { LinuxAdapter } from './linux-wg.js';
 import { request } from 'node:https';
 import { request as httpRequest } from 'node:http';
 
@@ -94,5 +95,6 @@ export class RouterOsAdapter {
 }
 
 export function createAdapter(cfg) {
+  if (cfg.wgAdapter === 'linux') return new LinuxAdapter(cfg);
   return cfg.wgAdapter === 'routeros' ? new RouterOsAdapter(cfg) : new NoneAdapter();
 }

@@ -60,8 +60,8 @@ fun SectionTabs(labels: List<String>, selected: Int, select: (Int) -> Unit) {
 fun ExtrasScreen(vm: AppViewModel) {
     var tab by rememberSaveable { mutableStateOf(0) }
     Column(Modifier.fillMaxSize()) {
-        SectionTabs(listOf("Open speed", "DHCP guard"), tab) { tab = it }
-        if (tab == 0) {
+        SectionTabs(listOf("Router rules", "Open speed", "DHCP guard"), tab) { tab = it }
+        if (tab == 0) AddonPanel(vm) else if (tab == 1) {
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
                 Feature("free") { FreeAllCard(vm) }
             }

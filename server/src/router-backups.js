@@ -1,3 +1,4 @@
+import { send } from './http.js';
 import { policy } from './plans.js';
 /**
  * Router backups kept on the server.
@@ -35,12 +36,6 @@ const KINDS = new Set(['rsc', 'backup']);
 
 class BackupError extends Error {
   constructor(message, status = 400, headers = {}) { super(message); this.status = status; this.headers = headers; }
-}
-
-function send(res, status, body, headers = {}) {
-  const payload = JSON.stringify(body);
-  res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), 'Cache-Control': 'no-store', ...headers });
-  res.end(payload);
 }
 
 /** Read the whole body up to `max` bytes. An oversized body is drained, then refused with 413. */
@@ -153,6 +148,9 @@ export function createRouterBackups(db, cfg) {
     try {
       const body = await readRaw(req, max);
       if (body.length === 0) throw new BackupError('the upload was empty');
+      if (kind === 'backup' || looksLikeRsc(body.toString('utf8'))) {
+        db.prepare('UPDATE routers SET backup_checked_at = ? WHERE id = ?').run(nowIso(), router.id);
+      }
       const last = lastOf(router.id, kind);
 
       if (kind === 'backup') {
@@ -209,7 +207,8 @@ export function createRouterBackups(db, cfg) {
 
   function list(res, router) {
     const rows = db.prepare('SELECT * FROM router_backups WHERE router_id = ? ORDER BY id DESC LIMIT 500').all(router.id);
-    send(res, 200, { router_id: router.id, categories: CATEGORIES, keep: cfg.routerBackupKeep, backups: rows.map(publicRow) });
+    send(res, 200, { router_id: router.id, categories: CATEGORIES, keep: cfg.routerBackupKeep, keep_binary: cfg.routerBackupKeepBinary,
+      checked_at: db.prepare('SELECT backup_checked_at FROM routers WHERE id=?').get(router.id).backup_checked_at, backups: rows.map(publicRow) });
   }
 
   async function compare(res, router, query) {

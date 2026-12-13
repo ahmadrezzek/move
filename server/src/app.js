@@ -1,3 +1,8 @@
+import { send as json, readJson as readBody, fail as err } from './http.js';
+import {saveImport,imports,readImport} from './device-files.js';
+import {certificateScript,servicePlan} from "./provision.js";
+import {ledgerRequest} from './ledger.js';
+import {healthRequest,prune} from './health.js';
 import { policy } from './plans.js';
 /**
  * HTTP application: routes, middleware, all endpoints.
@@ -42,24 +47,8 @@ import { buildEnrollScript } from './routeros-script.js';
 
 // ---- tiny helpers -------------------------------------------------------------------
 
-const json = (res, status, body) => {
-  const payload = JSON.stringify(body);
-  res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) });
-  res.end(payload);
-};
 import { saveEvents } from './activity.js';
 const ok = (res, body) => json(res, 200, body);
-const err = (res, status, msg) => json(res, status, { error: msg });
-
-function readBody(req, maxBytes = 65536) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let total = 0;
-    req.on('data', (c) => { total += c.length; if (total > maxBytes) reject(new Error('body too large')); else chunks.push(c); });
-    req.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString())); } catch { resolve({}); } });
-    req.on('error', reject);
-  });
-}
 
 // Split "GET /routers/5/enroll" into { method, parts: ['routers','5','enroll'] }.
 function parse(req) {
@@ -322,6 +311,8 @@ export function createApp(db, cfg, wgAdapter) {
       // ---- revoke device -----------------------------------------------------------
       if (method === 'DELETE' && parts[0] === 'auth' && parts[1] === 'device') {
         if (!authenticate(req, db)) return err(res, 401, 'unauthorised');
+        if (!track(req.account.id)) return err(res,409,'account busy');
+        await vpnAccess.disconnect(req.account.id,req.device.id);
         db.prepare('DELETE FROM devices WHERE id = ?').run(req.device.id);
         return ok(res, { message: 'device revoked' });
       }
@@ -370,10 +361,65 @@ export function createApp(db, cfg, wgAdapter) {
           db.exec('ROLLBACK');
           throw e;
         }
+        if (password) vpnAccess.syncSoon(id);
         return ok(res, { updated: true });
       }
 
       // ---- account info ------------------------------------------------------------
+      if (parts[0] === 'account' && parts.length === 2 && method === 'GET' && parts[1] === 'deletion') {
+        const raw = req.headers.authorization?.match(/^Bearer (.+)$/)?.[1];
+        if (!raw) return err(res,401,'unauthorised');
+        const receipt = db.prepare("SELECT 1 FROM deleted_devices WHERE token_hash=? AND deleted_at>?")
+          .get(sha256(raw),new Date(Date.now()-30*86400000).toISOString());
+        if (!receipt && !authenticate(req,db)) return err(res,401,'unauthorised');
+        return ok(res,{deleted:!!receipt});
+      }
+      if (parts[0] === 'account' && parts.length === 2 && method === 'GET' && parts[1] === 'notifications') {
+        if (!authenticate(req,db)) return err(res,401,'unauthorised');
+        const after = Number(new URL(req.url,'http://local').searchParams.get('after') ?? 0);
+        if (!Number.isSafeInteger(after) || after < 0) return err(res,400,'invalid cursor');
+        return ok(res,{items:db.prepare("SELECT id,at,detail FROM audit WHERE account_id=? AND action='owner.notification' AND id>? ORDER BY id LIMIT 100").all(req.account.id,after)});
+      }
+      if (parts[0]==='account' && ['snapshots','files'].includes(parts[1]) && [2,3].includes(parts.length)) {
+        if (!authenticate(req,db)) return err(res,401,'unauthorised');
+        const binary=parts[1]==='files';
+        const body=method==='POST' ? await readBody(req,binary?25*1024*1024:6*1024*1024) : null;
+        if (!authenticate(req,db)) return err(res,401,'unauthorised');
+        const id=req.account.id;
+        if (!policy(db,id).allowed.includes('backups')) return err(res,403,'feature disabled');
+        if (method==='POST' && parts.length===2) {
+          const saved=saveImport(db,cfg,id,body,binary);
+          return saved ? json(res,201,saved) : err(res,400,'invalid archive');
+        }
+        if (method!=='GET') return err(res,405,'method not allowed');
+        if (parts.length===2) return ok(res,{items:imports(db,id,binary)});
+        const file=readImport(db,cfg,id,Number(parts[2]),binary);
+        if (!file) return err(res,404,'archive unavailable');
+        return ok(res,binary?{name:file.name,digest:file.digest,data:file.bytes.toString('base64')}:{name:file.name,rsc:file.bytes.toString('utf8')});
+      }
+      if (method==='POST' && ((parts.length===2 && parts[0]==='account' && parts[1]==='certificate-script') ||
+          (parts.length===3 && parts[0]==='routers' && parts[2]==='service-plan'))) {
+        if (!authenticate(req,db)) return err(res,401,'unauthorised');
+        const body=await readBody(req,8192);
+        if (!authenticate(req,db)) return err(res,401,'unauthorised');
+        const id=req.account.id;
+        const flags=policy(db,id);
+        if (!flags.licence) return err(res,403,'licence required');
+        if (parts[0]==='routers' && !db.prepare('SELECT 1 FROM routers WHERE account_id=? AND id=?').get(id,Number(parts[1])))
+          return err(res,404,'router unavailable');
+        res.setHeader('Cache-Control','no-store');
+        try {
+          if (parts[0]==='account') return ok(res,{script:certificateScript(body.ip,cfg.wgServerAddress,body.port)});
+          if ((body.pppoe && !flags.allowed.includes('broadband')) || (body.hotspot && !flags.allowed.includes('hotspot')))
+            return err(res,403,'feature disabled');
+          const steps=servicePlan(body,cfg.wgServerAddress);
+          for (const opt of [body.hotspot,body.pppoe]) {
+            if (opt && [cfg.tunnelBase,cfg.vpnBase].some(ip=>ip.split('.').slice(0,3).join('.')+'.0'===opt.network))
+              return err(res,409,'network overlaps tunnel');
+          }
+          return ok(res,{steps});
+        } catch { return err(res,400,'invalid setup options'); }
+      }
       if (method === 'GET' && parts[0] === 'account' && parts.length === 1) {
         if (!authenticate(req, db)) return err(res, 401, 'unauthorised');
         const licences = db.prepare('SELECT id, serial, plan, status, expires_at FROM licences WHERE account_id = ?').all(req.account.id);
@@ -499,23 +545,32 @@ export function createApp(db, cfg, wgAdapter) {
         return json(res, 201, { id, name, serial, tunnel_ip: tunnelIp });
       }
 
-      // ---- phone VPN: the app generates its own key pair; the server registers only the public key ----
+      // Android normally supplies its own public key. Managed keys are opt-in and device-bound.
+      if (method==='DELETE' && parts.join('/')==='account/vpn') {
+        if (!authenticate(req,db)) return err(res,401,'unauthorised');
+        if (!track(req.account.id)) return err(res,409,'account busy');
+        await vpnAccess.disconnect(req.account.id,req.device.id);
+        return ok(res,{disconnected:true});
+      }
       if (method === 'POST' && parts[0] === 'account' && parts[1] === 'vpn' && parts.length === 2) {
         if (!authenticate(req, db)) return err(res, 401, 'unauthorised');
         const body = await readBody(req);
-        const pub = String(body.public_key ?? '');
-        if (!/^[A-Za-z0-9+/]{43}=$/.test(pub)) return err(res, 400, 'invalid public key');
+        if (!authenticate(req,db)) return err(res,401,'unauthorised');
+        const managed = body?.managed === true;
+        const pub = String(body?.public_key ?? '');
+        if (managed ? !!pub : !/^[A-Za-z0-9+/]{43}=$/.test(pub)) return err(res, 400, 'invalid public key');
         // Only an account with an active licence may use the VPN; vpn.js adds or restores the phone on the hub.
         if (!track(req.account.id)) return err(res, 409, 'account removal in progress');
-        const reg = await vpnAccess.register(req.account, pub);
+        const reg = await vpnAccess.register(req.account, pub, req.device.id, managed);
         if (reg.error) return err(res, reg.status, reg.error);
         return ok(res, {
+          private_key: reg.private_key,
           tunnel_ip: reg.tunnelIp,
           server_public_key: cfg.wgServerPublicKey,
           endpoint: cfg.wgEndpoint,
           endpoint_port: cfg.wgPort,
           hub_address: cfg.wgServerAddress,
-          allowed_ips: `${cfg.tunnelBase}/16`,
+          allowed_ips: db.prepare("SELECT tunnel_ip FROM routers WHERE account_id=? ORDER BY id").all(req.account.id).map(r=>r.tunnel_ip+"/32").join(","),
         });
       }
 
@@ -526,6 +581,22 @@ export function createApp(db, cfg, wgAdapter) {
 
         const account = db.prepare('SELECT account_id FROM routers WHERE id = ?').get(routerId);
         if (!track(account?.account_id)) return err(res, 409, 'account removal in progress');
+        if (method==='POST' && parts.length===3 && parts[2]==='ledger') {
+          if (!authenticate(req,db)) return err(res,401,'unauthorised');
+          const body=await readBody(req,131072);
+          res.setHeader('Cache-Control','no-store');
+          const [status,data]=ledgerRequest(db,cfg,req.account.id,routerId,body);
+          return json(res,status,data);
+        }
+        if (parts[2]==='health' && parts.length===4) {
+          const action=parts[3];
+          if (!(method==='GET' && action==='history') && !(method==='POST' && ['start','stop','sample'].includes(action))) return err(res,404,'not found');
+          const body=method==='POST'?await readBody(req,2048):{};
+          if (action!=='sample' && !authenticate(req,db)) return err(res,401,'unauthorised');
+          res.setHeader('Cache-Control','no-store');
+          const [status,data]=healthRequest(db,cfg,routerId,action,body,req.headers.authorization??'',req.account,audit);
+          return json(res,status,data);
+        }
         if (method === 'POST' && parts.length === 4 && parts[2] === 'setup') {
           const body = await readBody(req, 4096);
           if (!authenticate(req, db)) return err(res, 401, 'unauthorised');
@@ -588,7 +659,7 @@ export function createApp(db, cfg, wgAdapter) {
             catch (e) { return err(res, 502, 'could not remove the old peer from the hub; try again'); }
           }
           db.prepare('UPDATE licences SET serial = ? WHERE id = ?').run(newSerial, lic.id);
-          db.prepare('UPDATE routers SET serial = ?, public_key = NULL, api_user=NULL, api_password_enc=NULL, router_token_hash=NULL, last_seen=NULL, enroll_hash = NULL, enroll_expires = NULL, enrolled_at = NULL WHERE id = ?').run(newSerial, router.id);
+          db.prepare('UPDATE routers SET serial = ?, public_key = NULL, api_user=NULL, api_fingerprint=NULL, api_password_enc=NULL, router_token_hash=NULL, last_seen=NULL, enroll_hash = NULL, enroll_expires = NULL, enrolled_at = NULL WHERE id = ?').run(newSerial, router.id);
           audit(req.account.id, req.account.email, 'router.replace', `${router.serial} -> ${newSerial}`);
           return ok(res, { id: router.id, serial: newSerial, tunnel_ip: router.tunnel_ip, message: 'router replaced; enroll it again' });
         }
@@ -713,6 +784,10 @@ export function createApp(db, cfg, wgAdapter) {
   }
 
   const server = createServer(handle);
+  prune(db);
+  const pruneTimer = setInterval(()=>{ try { prune(db); } catch { console.error('health retention failed'); } }, 3600000);
+  pruneTimer.unref();
+  server.once('close',()=>clearInterval(pruneTimer));
   server.vpnAccess = vpnAccess; // index.js starts its sweep; tests call it directly
   return server;
 }

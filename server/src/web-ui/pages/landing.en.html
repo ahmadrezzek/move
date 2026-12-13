@@ -1,31 +1,30 @@
-  <section class="card hero">
-    <h1>Run your network from your phone and browser</h1>
-    <p>ARAM-TEK securely links your MikroTik router to the server, so you manage your subscribers and watch your network from one place, with a separate licence for each router.</p>
-    <div class="row start">
-      {{APK_BLOCK}}
-      {{WA_BLOCK}}
-      <a class="btn ghost" href="/pricing">Pricing</a>
-    </div>
-    {{APK_INFO}}
-  </section>
-
-  <section class="card">
-    <h2>App features</h2>
-    <ul class="feat">
-      <li>Manage PPP and hotspot subscribers: add, edit and disable them from the app, directly on your router.</li>
-      <li>Router monitoring: connection status, latency, CPU and memory use, and last seen.</li>
-      <li>One licence per account, activated for your router when you add it from the app with the device's real serial number.</li>
-      <li>Replace a failed router: the network and the licence move to the new one in clear steps.</li>
-      <li>Backups: a copy on the router, a copy in the app, and an encrypted copy on the server that the router uploads automatically when its configuration changes, with a comparison of any two copies to see what changed. <span class="muted">(comparison screens in the app are under development)</span></li>
-      <li>A secure VPN between your phone and your router over WireGuard.</li>
-      <li>Instant notifications with tones you choose by importance. <span class="muted">(under development)</span></li>
-      <li>Working without internet for a limited time, with automatic sync when the connection returns. <span class="muted">(under development)</span></li>
-      <li>A web page that shows your network as the app does, working while the router is connected.</li>
-    </ul>
-  </section>
-
-  <section class="card">
-    <h2>How does licensing work?</h2>
-    <p>Each account has one licence that covers one router. Create your account, and once it is activated add your router from the app using the device's real serial number. After the trial ends your data stays available to read and export, and renewal is done manually once payment is received.</p>
-    <p class="muted">Payment is made manually with USDT or Sham Cash, arranged with the app owner. Details are on the <a href="/pricing">pricing</a> page.</p>
-  </section>
+<section class="card hero mast">
+  <strong dir="ltr">ARAM-TEK &nbsp; / &nbsp; MikroTik</strong>
+  <h1>From network health to the last printed voucher</h1>
+  <p>Check router health in the browser. Use Android to review a subscription, check a radio link and renew service.</p>
+  <div class="row start">{{APK_BLOCK}} {{WA_BLOCK}}
+    <a class="btn ghost" href="/pricing">Plans and pricing</a>
+  </div>
+  {{APK_INFO}}
+</section>
+<h2>App features</h2>
+<div class="grid toolkit">
+<section class="card"><b dir="ltr">01</b><h3>Network overview</h3><p>Check WAN traffic, reachability, the latest heartbeat, CPU and memory when the network slows down.</p></section>
+<section class="card"><b dir="ltr">02</b><h3>Broadband</h3><p>Change PPP speeds, track payments and check the linked dish and sector before sharing a report.</p></section>
+<section class="card"><b dir="ltr">03</b><h3>Hotspot</h3><p>Choose a package and quantity, preview codes on A4, then send them to the router and verify creation before printing.</p></section>
+<section class="card"><b dir="ltr">04</b><h3>Alerts</h3><p>Review alerts by severity, choose a tone and allow notifications in Android settings.</p></section>
+<section class="card"><b dir="ltr">05</b><h3>Add-ons</h3><p>Review traffic limits and blocking rules before applying them. Shared server addresses can affect classification.</p></section>
+<section class="card"><b dir="ltr">06</b><h3>Settings and history</h3><p>Manage language, appearance and app lock. Check licence expiry and actions that reached the server.</p></section>
+</div>
+<section class="card steps"><h2>Connect your router</h2><ol>
+<li>Register by email and request activation. Your trial starts on owner approval.</li>
+<li>Join the local network. Check the router address and connection fingerprint in setup before entering admin credentials.</li>
+<li>Review setup and wait for the first heartbeat. Choose local access on site or WireGuard when remote access is enabled.</li>
+</ol><a class="btn" href="/signup">Create account</a></section>
+<section class="card faq"><h2>Operating your network</h2>
+<details><summary>Can I edit subscribers in a browser?</summary><p>Use Android to manage subscribers. The web dashboard shows network health, licences, backups and activity. Browser-based subscriber management is under development.</p></details>
+<details><summary>Do I need a certificate first?</summary><p>Setup can configure HTTPS over SSH with sufficient permissions. If management services are disabled, enable a local management channel first.</p></details>
+<details><summary>When is a new backup saved?</summary><p>A configured router submits regular RSC exports and a daily binary backup. The server separates subscriber and voucher edits from configuration changes and skips identical copies. Backups are encrypted on the server.</p></details>
+<details><summary>Does the tunnel expose the whole LAN?</summary><p>The phone routes to the linked router. From subscriber details, allow new web connections to a selected device for 30 minutes if the plan and firewall permit.</p></details>
+<details><summary>What is included in a trial?</summary><p>One account covers one router. Available tools depend on plan and account permissions. Confirm details with the owner before renewal.</p></details>
+<a href="/contact">Contact support</a> · <a href="/privacy">Data protection</a></section>

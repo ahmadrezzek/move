@@ -43,20 +43,27 @@ object Monitor {
         )
     }
 
-    /**
-     * Compares two snapshots and returns what changed. One sector going down is one event,
-     * not one event per subscriber behind it.
-     */
+    // Preserve the last known state for comparisons only, never for live status displays.
+    fun retainKnown(previous: Snapshot?, current: Snapshot): Snapshot {
+        if (previous == null) return current
+        val sectors = previous.sectors.associateBy { it.id to it.host }
+        val dishes = previous.dishes.associateBy { it.id to it.host }
+        return current.copy(
+            sectors = current.sectors.map { if (it.isUp || it.isDown) it else it.copy(status = sectors[it.id to it.host]?.status ?: it.status) },
+            dishes = current.dishes.map { if (it.isUp || it.isDown) it else it.copy(status = dishes[it.id to it.host]?.status ?: it.status) }
+        )
+    }
+
     fun diff(prev: Snapshot?, cur: Snapshot, now: Long = System.currentTimeMillis()): List<AlertEvent> {
         if (prev == null) return emptyList()
         val out = mutableListOf<AlertEvent>()
 
-        val prevSectors = prev.sectors.associateBy { it.num }
+        val prevSectors = prev.sectors.associateBy { it.id to it.host }
         val downNow = cur.sectors.filter { it.isDown }.map { it.num }.toSet()
         val downBefore = prev.sectors.filter { it.isDown }.map { it.num }.toSet()
 
         for (s in cur.sectors) {
-            val before = prevSectors[s.num] ?: continue
+            val before = prevSectors[s.id to s.host] ?: continue
             val suffix = if (s.name.isNotBlank() && s.name != "-") " · ${s.name}" else ""
             val affected = cur.subs.values.count { it.second == s.num }.toString()
             if (s.isDown && !before.isDown) {
@@ -66,18 +73,18 @@ object Monitor {
             }
         }
 
-        val prevDishes = prev.dishes.associateBy { it.user }
+        val prevDishes = prev.dishes.associateBy { it.user to it.host }
         for (d in cur.dishes) {
-            val before = prevDishes[d.user] ?: continue
+            val before = prevDishes[d.user to d.host] ?: continue
             val (label, sector) = cur.subs[d.user] ?: (d.user to null)
-            if (d.isDown && !before.isDown) {
+            if (d.isDown && (!before.isDown || (sector in downBefore && sector !in downNow))) {
                 // Hidden when the whole sector is down: that is already one alert.
                 if (sector == null || sector !in downNow) {
-                    out += AlertEvent(now, "dish_down", listOf(label, d.host))
+                    out += AlertEvent(now, "dish_down", listOf(label, d.host, d.user))
                 }
             } else if (d.isUp && before.isDown) {
-                if (sector == null || sector !in downBefore) {
-                    out += AlertEvent(now, "dish_up", listOf(label, d.host))
+                if (sector == null || sector !in downBefore && sector !in downNow) {
+                    out += AlertEvent(now, "dish_up", listOf(label, d.host, d.user))
                 }
             }
         }
@@ -98,10 +105,15 @@ object Monitor {
         }
 
         // Many subscribers gone at once usually means a general fault, not one customer's problem.
-        if (prev.activeKnown && cur.activeKnown && prev.activeNames.size >= 8 && out.none { it.kind == "sector_down" }) {
-            val dropped = prev.activeNames.size - cur.activeNames.size
-            if (dropped >= maxOf(8, prev.activeNames.size * 15 / 100)) {
-                out += AlertEvent(now, "mass_drop", listOf(dropped.toString(), cur.activeNames.size.toString(), prev.activeNames.size.toString()))
+        if (prev.activeKnown && cur.activeKnown) {
+            val previous = prev.activeNames.toSet()
+            val current = cur.activeNames.toSet()
+            val dropped = (previous - current).count { user ->
+                val sector = cur.subs[user]?.second ?: prev.subs[user]?.second
+                sector !in downNow
+            }
+            if (dropped >= 8 && dropped.toLong() * 100 >= previous.size.toLong() * 15) {
+                out += AlertEvent(now, "mass_drop", listOf(dropped.toString(), current.size.toString(), previous.size.toString()))
             }
         }
 

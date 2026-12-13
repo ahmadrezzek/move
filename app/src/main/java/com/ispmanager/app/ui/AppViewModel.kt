@@ -1,6 +1,7 @@
 package com.ispmanager.app.ui
 
 import android.app.Application
+import com.ispmanager.app.data.DashCard
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.compose.runtime.getValue
@@ -184,7 +185,104 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var portTick = 0
     private var dashTick = 0
 
+    val ledgerStatus = MutableStateFlow("Waiting for sync")
+    val expiryTasks = MutableStateFlow<Map<String,String>?>(null)
+    private var syncingLedger = false
+
+    fun syncLedger() {
+        if (syncingLedger) return
+        val conn = localConn() ?: return
+        val auth = eventSession.token ?: return
+        val binding = eventSession.binding
+        if (binding == null || runCatching { org.json.JSONObject(binding).optString("local") }.getOrNull() != conn.id) {
+            ledgerStatus.value = "Setup binding required"
+            return
+        }
+        syncingLedger = true
+        viewModelScope.launch {
+            try {
+                val ledger = currentLedger()
+                val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val flags = cachedAccess(eventSession).flags
+                    if ("billing" !in flags || "ledgerCloud" !in flags) return@withContext null
+                    ledger.sync(auth,binding)
+                }
+                if (localConn()?.id != conn.id || eventSession.token!=auth) return@launch
+                if (ok == null) {
+                    ledgerStatus.value = "Feature locked"
+                    return@launch
+                }
+                val updated = subscribers.value.map { sub ->
+                    val term = ledger.get(sub.id,sub.username)
+                    if(term.end==null || term==sub.info.term) sub else sub.copy(info=sub.info.copy(term=term))
+                }
+                subscribers.value = updated
+                val entries = updated.flatMap { sub ->
+                    sub.info.term?.rows.orEmpty().filter { it.paid!=0L }.map { row ->
+                        com.ispmanager.app.data.SaleEntry("term-"+row.id,row.date.toString(),"broadband",row.paid/100.0,sub.username)
+                    }
+                }
+                if(entries.isNotEmpty()) sales.value=salesStore.addNew(entries)
+                ledgerStatus.value = if(ok) "Sync completed" else "Ledger conflict"
+            } catch (ex:kotlinx.coroutines.CancellationException) { throw ex }
+            catch (_:Exception) { ledgerStatus.value="Sync pending" }
+            finally { syncingLedger=false }
+        }
+    }
+
+    fun resolveLedger(s:Subscriber) = exec { a ->
+        val ledger=currentLedger()
+        val (restored,discarded)=kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            ledger.restore(s,requireNotNull(eventSession.token),requireNotNull(eventSession.binding))
+        }
+        if(api()!==a) return@exec
+        for(id in discarded) sales.value=salesStore.remove(id)
+        subscribers.value=subscribers.value.map { if(it.id==s.id && it.username==s.username) it.copy(info=it.info.copy(term=restored)) else it }
+        message.value=tr("Server ledger restored. Review expiry settings.")
+        syncLedger()
+    }
+
+    fun ledgerConflict(s:Subscriber) = localConn()!=null && currentLedger().conflict(s)
+
+    fun inspectExpiry() {
+        val a=api() ?: return
+        viewModelScope.launch {
+            val tasks = try { com.ispmanager.app.data.ExpiryTask.inspect(a) }
+            catch (e:kotlinx.coroutines.CancellationException) { throw e }
+            catch (_:Exception) { null }
+            if(api()===a) expiryTasks.value=tasks
+        }
+    }
+
+    private suspend fun writeExpiry(a:RouterApi,s:Subscriber,end:LocalDate?) {
+        val conn=requireNotNull(localConn())
+        val tasks=requireNotNull(expiryTasks.value) { tr("Check scheduler status") }
+        val task=com.ispmanager.app.data.ExpiryTask.name(s.id,s.username)
+        val flags=cachedAccess(eventSession).flags
+        check("billing" in flags && (end==null || "routerExpiry" in flags)) { tr("Feature locked") }
+        check(end==null || !ledgerConflict(s))
+        com.ispmanager.app.data.ExpiryTask.change(a,eventSession,conn,s,end,tasks[task]) {
+            api()===a && eventSession.activityScope==activityScope
+        }
+        logAct(if(end==null) "monitorOff" else "monitorOn",s.label,tr("Router expiry schedule"))
+        inspectExpiry()
+    }
+
+    fun setExpiry(s:Subscriber,on:Boolean) = exec(tr("Saved")) { a ->
+        val t=currentLedger().get(s.id,s.username)
+        check(t==s.info.term) { tr("Refresh before saving again") }
+        check(!on || !t.automatic && !t.stopped)
+        writeExpiry(a,s,if(on) requireNotNull(t.end) else null)
+        if(api()===a) load(a)
+    }
+
     init {
+        viewModelScope.launch {
+            while (true) {
+                syncLedger()
+                kotlinx.coroutines.delay(30000)
+            }
+        }
         I18n.current = appPrefs.language
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             var current: String? = null
@@ -246,6 +344,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- activity log and undo ------------------------------------------------
 
+    internal fun recordAddon(action: String, text: String) = logAct(action, "", text)
+
     private fun logAct(action: String, subscriber: String, text: String) {
         if (eventSession.activityScope == activityScope) eventSession.enqueue(action, subscriber)
         activityLog.add(text)
@@ -298,7 +398,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun cutoffList(): List<Pair<Subscriber, Int>> {
         val today = LocalDate.now()
         val grace = cutoffDays.value
-        return subscribers.value.filter { !it.disabled && payStatus(it.info).kind == PayKind.UNPAID }.mapNotNull { s ->
+        return subscribers.value.filter { !it.disabled && it.info.term == null && payStatus(it.info).kind == PayKind.UNPAID }.mapNotNull { s ->
             val late = s.info.day?.let { today.dayOfMonth - it } ?: return@mapNotNull null
             if (late >= grace) s to late else null
         }.sortedByDescending { it.second }
@@ -327,7 +427,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ---- complaint report -----------------------------------------------------------
 
     /** progress 0..1 while measuring; text is set when the report is ready. */
-    data class ReportState(val running: Boolean, val progress: Float, val text: String = "", val error: String = "")
+    data class ReportState(val running: Boolean, val progress: Float, val text: String = "", val error: String = "", val instant: Boolean = false)
 
     val report = MutableStateFlow<ReportState?>(null)
     private var reportJob: kotlinx.coroutines.Job? = null
@@ -362,12 +462,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val connection = activeConn() ?: return
         val key = eventSession.activityScope + "/" + connection.id
         clearReport()
-        report.value = ReportState(true, 0f)
+        report.value = ReportState(true, 0f, instant = true)
         reportJob = viewModelScope.launch {
             try {
-                val online = s.username in a.activeNames()
+                val sessions = a.activeNames().count { it == s.username }
                 val stamp = java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
-                val text = if (online) {
+                val text = if (sessions > 1) {
+                    "🟢 اشتراكك متصل بأكثر من جلسة. تعذر تحديد استهلاك خط واحد."
+                } else if (sessions == 1) {
                     val rates = RecentTraffic.rates(key, s.username, android.os.SystemClock.elapsedRealtime())
                     buildString {
                         appendLine("🟢 اشتراكك متصل حالياً.")
@@ -385,16 +487,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         catch (_: Exception) { null }
                     val sector = watch?.first?.singleOrNull { it.num == s.info.sector }
                     val dish = watch?.second?.singleOrNull { it.user == s.username && it.host == s.info.dishIp }
-                    com.ispmanager.app.data.offlineSummary(sector?.status?.lowercase(), dish?.status?.lowercase())
+                    val previous = RecentTraffic.previous(key, s.username, android.os.SystemClock.elapsedRealtime())
+                    buildString {
+                        appendLine("بحسب آخر حالة سجّلها نظام المراقبة")
+                        append(com.ispmanager.app.data.offlineSummary(sector?.status?.lowercase(), dish?.status?.lowercase()))
+                        if (previous != null) {
+                            val r = previous.rates
+                            appendLine()
+                            appendLine()
+                            appendLine("آخر قياس متاح قبل الانقطاع (منذ ${previous.ageSeconds} ث، مدة القياس ${r.seconds} ث)")
+                            appendLine("متوسط التحميل ${mbps(r.download)} ميغابت/ث والرفع ${mbps(r.upload)} ميغابت/ث")
+                            append("أعلى تحميل ${mbps(r.peakDown)} ميغابت/ث والرفع ${mbps(r.peakUp)} ميغابت/ث")
+                        }
+                    }
                 }
-                if (isActive && activeConn() == connection)
-                    report.value = ReportState(false, 1f, "عزيزي المشترك ${s.label}،\n$text\nوقت الفحص $stamp")
+                if (isActive && activeConn() == connection && key == eventSession.activityScope + "/" + connection.id)
+                    report.value = ReportState(false, 1f, "عزيزي المشترك ${s.label}،\n$text\nوقت الفحص $stamp", instant = true)
+                else if (isActive) report.value = null
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
             catch (_: Exception) { report.value = ReportState(false, 0f, error = tr("Cannot reach the router")) }
         }
     }
 
     fun runReport(s: Subscriber, seconds: Int = 300) {
+        if (!s.online || seconds <= 0) return instantReport(s)
         val a = api() ?: return
         reportJob?.cancel()
         report.value = ReportState(true, 0f)
@@ -732,6 +848,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun load(a: RouterApi) {
+        val ledger = com.ispmanager.app.data.TermStore(application,activityScope,localConn()?.id ?: return)
         val secrets = a.listSecrets()
         val active = a.listActive().associateBy { it.optString("name") }
         val profs = a.listProfiles()
@@ -742,11 +859,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val (sec, dish) = a.watchLists()
             sectors.value = sec.sortedBy { it.num }
             dishes.value = dish
+            dashboardWatchReady.value = true
         } catch (e: Exception) {
+            dashboardWatchReady.value = false
             // keep the previous values
         }
         try { freeQueues.value = a.listFreeQueues() } catch (e: Exception) { /* queue access is optional */ }
         events.value = eventLog.all()
+        if (api() !== a) return
         subscribers.value = secrets.map { o ->
             val name = o.optString("name")
             val act = active[name]
@@ -758,7 +878,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 rawComment = o.optString("comment"),
                 info = CommentCodec.parse(o.optString("comment")).let { i ->
                     // The price belongs to the package: it wins over any fee typed in the comment.
-                    prices[o.optString("profile")]?.let { pr -> i.copy(fee = pr) } ?: i
+                    i.copy(fee = prices[o.optString("profile")] ?: i.fee,
+                        term = ledger.get(o.optString(".id"),name).takeIf { it.end != null })
                 },
                 online = act != null,
                 address = act?.optString("address").orEmpty(),
@@ -777,7 +898,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun refreshQuiet() {
         val a = api() ?: return
         viewModelScope.launch {
-            try { load(a) } catch (e: Exception) { /* the next tick tries again */ }
+            try { load(a) } catch (e: Exception) { if (api() === a) dashboardWatchReady.value = false }
         }
     }
 
@@ -794,6 +915,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun updateSubscriber(s: Subscriber, f: SubForm, onDone: () -> Unit) = exec(tr("Saved"), onDone) { a ->
+        check(s.info.term == null || f.username.trim() == s.username) { tr("Keep the username linked to this ledger") }
         val fields = mutableMapOf(
             "name" to f.username.trim(),
             "profile" to f.profile,
@@ -801,6 +923,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             "disabled" to (!f.enabled).toString()
         )
         if (f.password.isNotBlank()) fields["password"] = f.password
+        if (s.info.term != null && s.disabled == f.enabled) currentLedger().manual(s.id,s.username)
         a.patchSecret(s.id, fields)
         val changed = f.profile != s.profile || !f.enabled ||
             f.username.trim() != s.username || f.password.isNotBlank()
@@ -1234,7 +1357,59 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun reloadSectorReports() { sectorReports.value = sectorStore.all() }
 
+    fun retryTerm(s: Subscriber) = exec(tr("Saved")) { a ->
+        val conn = requireNotNull(localConn())
+        check(conn.useHttps && !conn.certFingerprint.isNullOrBlank()) { tr("Verify router HTTPS first") }
+        check("billing" in cachedAccess(eventSession).flags) { tr("Feature locked") }
+        val ledger = currentLedger()
+        ledger.enforce(a,s.id,s.username)
+        if (api() === a) load(a)
+    }
+
+    fun saveTerm(s: Subscriber, row: com.ispmanager.app.data.Movement?, automatic: Boolean? = null) = exec { a ->
+        val conn = requireNotNull(localConn())
+        check(subscribers.value.any { it.id == s.id && it.username == s.username } && eventSession.activityScope == activityScope)
+        check("billing" in cachedAccess(eventSession).flags) { tr("Feature locked") }
+        val ledger = com.ispmanager.app.data.TermStore(application,activityScope,conn.id)
+        if (automatic == true) check(conn.useHttps && !conn.certFingerprint.isNullOrBlank()) { tr("Verify router HTTPS first") }
+        if(row!=null && row.reverses.isNotEmpty()) check("ledgerCorrect" in cachedAccess(eventSession).flags)
+        val task=com.ispmanager.app.data.ExpiryTask.name(s.id,s.username)
+        val scheduled=expiryTasks.value?.containsKey(task)==true
+        if (row?.end!=null && scheduled) check("routerExpiry" in cachedAccess(eventSession).flags) { tr("Remove schedule") }
+        if(automatic==true) check(!scheduled)
+        if(row?.end!=null && s.info.term!=null && expiryTasks.value==null && "routerExpiry" in cachedAccess(eventSession).flags)
+            message.value=tr("Check router schedule before renewal")
+        val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ledger.post(s,row,automatic) }
+        ledgerStatus.value="Sync pending"
+        syncLedger()
+        if (api() !== a) return@exec
+        subscribers.value = subscribers.value.map { if (it.id == s.id && it.username == s.username)
+            it.copy(info=it.info.copy(term=result)) else it }
+        try {
+            if (row != null && row.paid != 0L) {
+                sales.value = salesStore.addNew(listOf(com.ispmanager.app.data.SaleEntry("term-" + row.id,
+                    row.date.toString(),com.ispmanager.app.data.SaleEntry.BROADBAND,row.paid / 100.0,s.username)))
+            }
+            if (row == null) logAct(if (automatic == true) "monitorOn" else "monitorOff",s.label,tr("Subscription ledger updated"))
+            else {
+                if (row.end != null) logAct("extension",s.label,tr("Subscription ledger updated"))
+                if (row.reverses.isNotEmpty()) logAct("unpaid",s.label,tr("Reverse entry"))
+                if (row.paid > 0) logAct("paid",s.label,tr("Payment updated"))
+            }
+            message.value = if(row?.end!=null && s.info.term!=null && expiryTasks.value==null)
+                tr("Check the router schedule separately.") else tr("Saved")
+            if (scheduled && row?.end!=null) writeExpiry(a,s,row.end)
+            if (result.stopped || (result.automatic && result.expired(LocalDate.now()))) {
+                check(conn.useHttps && !conn.certFingerprint.isNullOrBlank())
+                ledger.enforce(a,s.id,s.username)
+                if (api() === a) load(a)
+            }
+        } catch (ex: kotlinx.coroutines.CancellationException) { throw ex }
+        catch (_: Exception) { message.value = tr("Ledger saved. Check router status before retrying.") }
+    }
+
     fun setPaid(s: Subscriber, year: Int, month: Int, paid: Boolean) = exec(tr("Payment updated")) { a ->
+        check(s.info.term == null) { tr("Use the subscription ledger") }
         offerUndo(tr("Payment of %s", s.label), listOf(s))
         logAct(if (paid) "paid" else "unpaid", s.label, if (paid) tr("%s: month %s marked paid", s.label, month) else tr("%s: month %s marked unpaid", s.label, month))
         a.patchSecret(s.id, mapOf("comment" to CommentCodec.encode(s.info.withMonth(year, month, paid))))
@@ -1242,10 +1417,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         load(a)
     }
 
+    private fun currentLedger() = com.ispmanager.app.data.TermStore(application,activityScope,requireNotNull(localConn()).id)
+
     fun setDisabled(s: Subscriber, disabled: Boolean) =
         exec(if (disabled) tr("Subscriber disabled") else tr("Subscriber enabled")) { a ->
             offerUndo(tr("Account of %s", s.label), listOf(s))
             logAct(if (disabled) "disable" else "enable", s.label, if (disabled) tr("%s: disabled", s.label) else tr("%s: enabled", s.label))
+            if (s.info.term != null) currentLedger().manual(s.id,s.username)
             a.patchSecret(s.id, mapOf("disabled" to disabled.toString()))
             if (disabled && s.online) a.kick(s.username)
             load(a)
@@ -1265,9 +1443,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteSubscriber(s: Subscriber, onDone: () -> Unit) = exec(tr("Subscriber deleted"), onDone) { a ->
+        if (s.info.term!=null) {
+            val tasks=com.ispmanager.app.data.ExpiryTask.inspect(a)
+            check(com.ispmanager.app.data.ExpiryTask.name(s.id,s.username) !in tasks) { tr("Remove schedule") }
+        }
         logAct("delete", s.label, tr("%s: deleted", s.label))
         if (s.online) a.kick(s.username)
+        val ledger = currentLedger()
         a.deleteSecret(s.id)
+        ledger.archive(s.id,s.username)
         syncDish(a, s.username, s.username, "")
         load(a)
     }
@@ -1318,6 +1502,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun bulkDisable(list: List<Subscriber>, disabled: Boolean, onDone: () -> Unit) =
         bulk(list, if (disabled) tr("Disabled") else tr("Enabled"), onDone) { a, s ->
+            if (s.info.term != null) currentLedger().manual(s.id,s.username)
             a.patchSecret(s.id, mapOf("disabled" to disabled.toString()))
             if (disabled && s.online) a.kick(s.username)
         }
@@ -1329,7 +1514,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
 
     fun bulkPaid(list: List<Subscriber>, year: Int, month: Int, paid: Boolean, onDone: () -> Unit) =
-        bulk(list, if (paid) tr("Marked paid") else tr("Marked unpaid"), onDone) { a, s ->
+        bulk(list.filter { it.info.term == null }, if (paid) tr("Marked paid") else tr("Marked unpaid"), onDone) { a, s ->
             a.patchSecret(s.id, mapOf("comment" to CommentCodec.encode(s.info.withMonth(year, month, paid))))
             recordPayment(s, year, month, paid)
         }
@@ -1427,47 +1612,73 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ---- dashboard: router health, WAN graph, top users -------------------------
 
     private suspend fun resolveWan(a: RouterApi): String? {
-        val chosen = appPrefs.wanPort
+        val chosen = chosenWan()
         if (chosen.isNotBlank()) return chosen
         return try { a.defaultRouteInterface() } catch (e: Exception) { null }
             ?: try { a.listPorts().firstOrNull { it.type == "ether" && it.running }?.name } catch (e: Exception) { null }
     }
 
-    fun chosenWan(): String = appPrefs.wanPort
+    suspend fun wanChoices(): List<String> = try {
+        api()?.wanChoices().orEmpty()
+    } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+    catch (_: Exception) { emptyList() }
+
+    fun chosenWan(): String = appPrefs.portFor(localConn()?.id.orEmpty())
 
     fun setWanPort(name: String) {
-        appPrefs.wanPort = name
+        appPrefs.savePort(localConn()?.id ?: return, name)
         wanName.value = null
         wanHistory.value = emptyList()
     }
 
+    suspend fun dashboardPorts() = api()?.listPorts()?.filterNot { it.disabled }
+    suspend fun dashboardCards() = api()?.cardStates()?.values?.groupingBy { it.second }?.eachCount()
+    val dashboardWatchReady = MutableStateFlow(false)
+
     /** First load of the dashboard; after that call [tickDashboard] every couple of seconds. */
-    suspend fun loadDashboard() {
+    suspend fun loadDashboard(visible: List<DashCard>) {
         wanHistory.value = emptyList()
         wanName.value = null
         dashTick = 0
-        tickDashboard()
+        resource.value = null
+        topUsers.value = emptyList()
+        tickDashboard(visible)
     }
 
     /** One sample every 2 seconds, so 450 samples are 15 minutes. */
     private val WAN_SAMPLES = 450
 
-    suspend fun tickDashboard() {
+    suspend fun tickDashboard(visible: List<DashCard>) {
         val a = api() ?: return
         try {
-            if (wanName.value == null) wanName.value = resolveWan(a)
-            val wan = wanName.value
-            if (wan != null) {
-                val t = a.trafficNow(listOf(wan))[wan]
-                // On the WAN port, rx is what comes in from the provider (download).
-                if (t != null) wanHistory.value = (wanHistory.value + (t.first to t.second)).takeLast(WAN_SAMPLES)
+            if (DashCard.WAN in visible) {
+                val manual = chosenWan()
+                if (manual.isNotBlank()) wanName.value = manual
+                else if (dashTick % 15 == 0 || (wanName.value == null && dashTick % 5 == 0)) {
+                    val route = try { a.defaultRouteInterface() }
+                        catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                        catch (_: Exception) { null }
+                    if (route != wanName.value) {
+                        wanName.value = route
+                        wanHistory.value = emptyList()
+                    }
+                }
+                val wan = wanName.value
+                if (wan != null) {
+                    val t = a.trafficNow(listOf(wan))[wan]
+                    // On the WAN port, rx is what comes in from the provider (download).
+                    wanHistory.value = if (t == null) emptyList() else (wanHistory.value + t).takeLast(WAN_SAMPLES)
+                }
             }
             if (dashTick % 5 == 0) {
                 resource.value = a.resources()
-                updateTopUsers(a)
+                if (DashCard.TOP in visible) updateTopUsers(a)
             }
-            dashError.value = null
-        } catch (e: Exception) {
+            if (dashTick % 5 == 0 || DashCard.WAN in visible && wanHistory.value.isNotEmpty()) dashError.value = null
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) {
+            wanHistory.value = emptyList()
+            topUsers.value = emptyList()
             dashError.value = e.message ?: tr("Request failed")
         }
         dashTick++
@@ -1584,6 +1795,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun clearRouterData() {
+        dashboardWatchReady.value = false
+        expiryTasks.value=null
+        ledgerStatus.value="Waiting for sync"
         clearReport()
         discardDraft()
         apiCache = null

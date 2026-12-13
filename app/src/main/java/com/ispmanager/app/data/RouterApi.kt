@@ -60,6 +60,7 @@ class RouterApi(private val conn: RouterConn) {
     val seenFingerprint: String? get() = trust.seen
 
     private val client: OkHttpClient = OkHttpClient.Builder().apply {
+        if (SetupRules.localIp(conn.host)) proxy(java.net.Proxy.NO_PROXY)
         followRedirects(false)
         followSslRedirects(false)
         connectTimeout(8, TimeUnit.SECONDS)
@@ -130,6 +131,18 @@ class RouterApi(private val conn: RouterConn) {
     }
 
     // ---- PPP secrets -------------------------------------------------------
+
+    suspend fun billingUsers() = objects(call("GET", "/ppp/secret?.proplist=.id,name,disabled")).mapNotNull {
+        val state = it.optString("disabled").toBooleanStrictOrNull() ?: return@mapNotNull null
+        Triple(it.getString(".id"),it.getString("name"),state)
+    }
+
+    suspend fun billingState(id: String, user: String): Boolean {
+        require(id.matches(Regex("[*][a-fA-F0-9]+")))
+        val row = JSONObject(call("GET", "/ppp/secret/$id?.proplist=.id,name,disabled"))
+        check(row.getString(".id") == id && row.getString("name") == user)
+        return row.getString("disabled").toBooleanStrict()
+    }
 
     suspend fun listSecrets(): List<JSONObject> = objects(call("GET", "/ppp/secret"))
 
@@ -314,8 +327,9 @@ class RouterApi(private val conn: RouterConn) {
         val body = JSONObject().put("interface", names.joinToString(",")).put("once", "")
         val out = mutableMapOf<String, Pair<Long, Long>>()
         for (o in objects(call("POST", "/interface/monitor-traffic", body))) {
-            out[o.optString("name")] = (o.optString("rx-bits-per-second").toLongOrNull() ?: 0L) to
-                (o.optString("tx-bits-per-second").toLongOrNull() ?: 0L)
+            val rx = o.optString("rx-bits-per-second").toLongOrNull() ?: continue
+            val tx = o.optString("tx-bits-per-second").toLongOrNull() ?: continue
+            if (rx >= 0 && tx >= 0) out[o.optString("name")] = rx to tx
         }
         return out
     }
@@ -403,11 +417,18 @@ class RouterApi(private val conn: RouterConn) {
             .firstOrNull { android.util.Patterns.IP_ADDRESS.matcher(it).matches() }.orEmpty()
     }
 
+    suspend fun wanChoices(): List<String> =
+        objects(call("GET", "/interface?.proplist=name,dynamic,type"))
+            .filter { it.optString("dynamic") != "true" }
+            .map { it.optString("name") }
+            .filter { it.isNotBlank() && ',' !in it }
+            .distinct().sorted()
+
     suspend fun defaultRouteInterface(): String? {
         val routes = objects(call("GET", "/ip/route?dst-address=0.0.0.0/0"))
-        val best = routes.firstOrNull { it.optString("active") == "true" } ?: routes.firstOrNull() ?: return null
+        val best = routes.firstOrNull { it.optString("active") == "true" } ?: return null
         val gw = best.optString("immediate-gw").ifBlank { best.optString("gateway") }
-        return gw.substringAfter('%', "").ifBlank { null }
+        return wanGatewayPort(gw)
     }
 
     suspend fun createBackup(name: String) {

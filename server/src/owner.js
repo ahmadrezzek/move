@@ -1,3 +1,7 @@
+import { send, readJson, cookieValue, fail } from './http.js';
+import {readImport} from './device-files.js';
+import { accountRouters } from './account-file.js';
+import {history} from './health.js';
 import { plans,features,policy,changePlan } from './plans.js';
 /**
  * Owner panel: a separate login for the app owner (not clients), protected by password + TOTP,
@@ -26,33 +30,6 @@ const HEADERS_HTML = {
   'Referrer-Policy': 'no-referrer',
   'Cache-Control': 'no-store',
 };
-
-function send(res, status, body, headers = {}) {
-  const payload = typeof body === 'string' ? body : JSON.stringify(body);
-  const type = typeof body === 'string' ? 'text/plain; charset=utf-8' : 'application/json';
-  res.writeHead(status, { 'Content-Type': type, 'Content-Length': Buffer.byteLength(payload), 'Cache-Control': 'no-store', ...headers });
-  res.end(payload);
-}
-const fail = (res, status, msg) => send(res, status, { error: msg });
-
-function readJson(req, maxBytes = 65536) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let total = 0;
-    req.on('data', (c) => { total += c.length; if (total > maxBytes) reject(new Error('body too large')); else chunks.push(c); });
-    req.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString() || '{}')); } catch { resolve({}); } });
-    req.on('error', reject);
-  });
-}
-
-function cookieValue(req, name) {
-  const raw = req.headers.cookie ?? '';
-  for (const part of raw.split(';')) {
-    const [k, ...v] = part.trim().split('=');
-    if (k === name) return v.join('=');
-  }
-  return null;
-}
 
 /** Create an owner with a password and a fresh TOTP secret. Returns the secret (show once). */
 export function createOwner(db, cfg, email, password) {
@@ -133,6 +110,26 @@ export function createOwnerRoutes(db, cfg, wgAdapter, { releases, routerBackups,
     const s = session(req);
     if (!s) return fail(res, 401, 'sign in required'), true;
     const actor = `owner:${s.email}`;
+    if (parts[2]==='accounts' && parts.length===5 && parts[4]==='notifications' && method==='POST') {
+      const id=accountIdOf(parts,3);
+      const body=await readJson(req);
+      if (!db.prepare('SELECT 1 FROM accounts WHERE id=?').get(id)) return fail(res,404,'account not found'),true;
+      if (typeof body?.message!=='string' || !body.message.trim() || body.message.length>1000)
+        return fail(res,400,'invalid message'),true;
+      audit(id,actor,'owner.notification',body.message.trim());
+      send(res,201,{sent:true});
+      return true;
+    }
+    if (parts[2]==='accounts' && parts.length===6 && ['snapshots','files'].includes(parts[4]) && method==='GET') {
+      const id=accountIdOf(parts,3);
+      const file=readImport(db,cfg,id,Number(parts[5]),parts[4]==='files');
+      if (!file) return fail(res,404,'archive unavailable'),true;
+      audit(id,actor,'archive.download',parts[4]+'/'+Number(parts[5]));
+      res.writeHead(200,{'Content-Type':'application/octet-stream','Cache-Control':'no-store',
+        'Content-Disposition':'attachment', ...(file.digest?{'X-SHA256':file.digest}:{})});
+      res.end(file.bytes);
+      return true;
+    }
 
     if (parts[2] === 'plans' && parts.length === 3) {
       if (method === 'GET') {
@@ -175,18 +172,28 @@ export function createOwnerRoutes(db, cfg, wgAdapter, { releases, routerBackups,
       if (!account) return fail(res, 404, 'account not found'), true;
       const routers = db.prepare('SELECT id,name,serial,last_seen,public_key,router_token_hash FROM routers WHERE account_id = ?').all(id);
       if (method === 'GET') {
-        const activity = db.prepare('SELECT at,actor,action,detail FROM audit WHERE account_id = ? ORDER BY id DESC LIMIT 200').all(id);
-        send(res, 200, { activity, routers: routers.map(({ public_key, router_token_hash, ...r }) => ({
-          ...r, network_name: account.network_name,
-          online: !!r.last_seen && Date.now() - Date.parse(r.last_seen) < cfg.onlineSeconds * 1000,
-        })) });
+        const before = Number(new URL(req.url, 'http://localhost').searchParams.get('before') ?? Number.MAX_SAFE_INTEGER);
+        if (!Number.isSafeInteger(before) || before < 1) return fail(res,400,'invalid cursor'),true;
+        const activity = db.prepare('SELECT id,at,actor,action,detail FROM audit WHERE account_id = ? AND id < ? ORDER BY id DESC LIMIT 200').all(id,before);
+        const access = policy(db,id);
+        send(res, 200, {
+          activity,
+          total: db.prepare('SELECT count(*) AS n FROM audit WHERE account_id=?').get(id).n,
+          devices: db.prepare('SELECT name,created_at,last_seen FROM devices WHERE account_id=? ORDER BY last_seen DESC').all(id),
+          peers: db.prepare('SELECT tunnel_ip,created_at,on_hub FROM vpn_peers WHERE account_id=? ORDER BY created_at DESC').all(id),
+          plan: access.name, permissions: access.allowed.map(k=>features[k]),
+          routers: accountRouters(db,id,cfg.onlineSeconds).map(r=>({...r,network_name:account.network_name}))
+        });
         return true;
       }
-      if (body?.confirm !== true || body.email !== account.email) return fail(res, 400, 'confirmation required'), true;
+      if (![true,"DELETE"].includes(body?.confirm) || body.email !== account.email) return fail(res, 400, 'confirmation required'), true;
       if (deleting.has(id) || active.has(id)) return fail(res, 409, 'الحساب مشغول، أعد المحاولة'), true;
       deleting.add(id);
       try {
         db.prepare('UPDATE accounts SET disabled = 1 WHERE id = ?').run(id);
+        db.prepare("DELETE FROM deleted_devices WHERE deleted_at <= ?").run(new Date(Date.now()-30*86400000).toISOString());
+        db.prepare("INSERT OR REPLACE INTO deleted_devices SELECT token_hash,? FROM devices WHERE account_id=?").run(nowIso(),id);
+        db.prepare("DELETE FROM devices WHERE account_id=?").run(id);
         const result = await vpnAccess.sync(id, { force: true });
         if (result.failures) throw new Error('phone cleanup failed');
         for (const r of routers) {
@@ -224,7 +231,7 @@ export function createOwnerRoutes(db, cfg, wgAdapter, { releases, routerBackups,
     if (method === 'GET' && parts[2] === 'accounts' && parts.length === 3) {
       const rows = db.prepare(`
         SELECT a.id, a.email, a.phone, a.full_name, a.network_name, a.created_at, a.disabled, a.activated_at
-        FROM accounts a ORDER BY a.id DESC LIMIT 300
+        FROM accounts a ORDER BY a.id DESC
       `).all();
       const lic = db.prepare('SELECT id, account_id, serial, plan, status, expires_at FROM licences ORDER BY id').all();
       const byAcc = new Map();
@@ -303,6 +310,8 @@ export function createOwnerRoutes(db, cfg, wgAdapter, { releases, routerBackups,
       if (!r.changes) return fail(res, 404, 'account not found'), true;
       // Sign the client out everywhere after a password reset.
       db.prepare('DELETE FROM devices WHERE account_id = ?').run(accountId);
+      db.prepare('DELETE FROM web_sessions WHERE account_id=?').run(accountId);
+      vpnAccess?.syncSoon(accountId);
       audit(accountId, actor, 'account.password_reset', 'password reset by owner');
       send(res, 200, { message: 'password changed; the client is signed out on all devices' });
       return true;
@@ -344,6 +353,12 @@ export function createOwnerRoutes(db, cfg, wgAdapter, { releases, routerBackups,
       return true;
     }
 
+    if (method==='GET' && parts[2]==='routers' && parts.length===5 && parts[4]==='health') {
+      const id=Number(parts[3]);
+      if(!Number.isSafeInteger(id)||!db.prepare('SELECT id FROM routers WHERE id=?').get(id)) return fail(res,404,'not found'),true;
+      send(res,200,history(db,id));
+      return true;
+    }
     if (method === 'GET' && parts[2] === 'routers' && parts.length === 3) {
       const rows = db.prepare(`
         SELECT r.id, r.name, r.serial, r.tunnel_ip, r.enrolled_at, r.last_seen, r.latency_ms,

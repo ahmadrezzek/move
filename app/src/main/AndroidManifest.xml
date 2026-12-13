@@ -13,7 +13,7 @@
     <application
         android:allowBackup="false"
         android:icon="@drawable/ic_launcher"
-        android:label="ISP Manager"
+        android:label="${ispLabel}"
         android:supportsRtl="true"
         android:theme="@style/Theme.ISPManager"
         android:usesCleartextTraffic="true">

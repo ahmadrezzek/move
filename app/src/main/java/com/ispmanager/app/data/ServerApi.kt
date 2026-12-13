@@ -86,6 +86,12 @@ object ServerApi {
     }
 
     /** Routers of this account: id, name, serial, tunnel_ip, last_seen (ISO time or null), latency_ms. */
+    fun ledger(token: String, router: Int, body: JSONObject) =
+        call("POST", "/routers/$router/ledger", body, token)
+
+    fun health(token: String, router: Int, action: String, body: JSONObject = JSONObject()): JSONObject =
+        call(if (action=="history") "GET" else "POST", "/routers/$router/health/$action", body, token)
+
     fun backups(token: String, router: Int): JSONArray =
         call("GET", "/routers/$router/backups", token = token).getJSONArray("backups")
 

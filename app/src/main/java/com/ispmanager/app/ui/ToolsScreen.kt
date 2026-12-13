@@ -1,5 +1,7 @@
 package com.ispmanager.app.ui
 
+import com.ispmanager.app.data.WanIcon
+import com.ispmanager.app.data.WanDisplay
 import android.Manifest
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -112,7 +114,7 @@ private fun SettingsHub(onPage: (String) -> Unit, onActivity: () -> Unit, summar
 }
 
 @Composable
-fun SettingsScreen(vm: AppViewModel, onRouter: () -> Unit, onBack: () -> Unit, onActivity: () -> Unit, onApiGuide: () -> Unit, onAddRouter: () -> Unit, onRouters: () -> Unit, onChangeAccess: () -> Unit) {
+fun SettingsScreen(vm: AppViewModel, onRouter: () -> Unit, onBack: () -> Unit, onActivity: () -> Unit, onApiGuide: () -> Unit, onRouters: () -> Unit, onChangeAccess: () -> Unit) {
     val context = LocalContext.current
     val prefs = remember { MonitorPrefs(context) }
     val subs by vm.subscribers.collectAsStateWithLifecycle()
@@ -136,7 +138,8 @@ fun SettingsScreen(vm: AppViewModel, onRouter: () -> Unit, onBack: () -> Unit, o
     var country by remember { mutableStateOf(countrySaved) }
     var pickCutoff by remember { mutableStateOf(false) }
     val ports by vm.ports.collectAsStateWithLifecycle()
-    var wan by remember { mutableStateOf(vm.chosenWan()) }
+    val routerId by vm.activeId.collectAsStateWithLifecycle()
+    var wan by remember(routerId) { mutableStateOf(vm.chosenWan()) }
 
     var alertsOn by remember { mutableStateOf(prefs.enabled) }
     var interval by remember { mutableStateOf(prefs.intervalSec) }
@@ -211,7 +214,6 @@ fun SettingsScreen(vm: AppViewModel, onRouter: () -> Unit, onBack: () -> Unit, o
                     MenuItem(Icons.Filled.VpnKey, "Limited router user", "Create a safer user for this app instead of admin", onApiGuide)
                     MenuItem(Icons.Filled.Router, "Connection mode", "Switch network or run setup", onChangeAccess)
                     MenuItem(Icons.Filled.Router, "My routers", "Routers on your account and whether they are online", onRouters)
-                    MenuItem(Icons.Filled.Router, "Add router by serial", "Register a licensed router and get its setup script", onAddRouter)
             SectionCard("Network details") {
                 Text("Printed on every payment receipt.", color = Ui.Muted, fontSize = 12.sp)
                 OutlinedTextField(
@@ -235,16 +237,48 @@ fun SettingsScreen(vm: AppViewModel, onRouter: () -> Unit, onBack: () -> Unit, o
                     Text("Save network details")
                 }
             }
-            SectionCard("WAN port (dashboard graph)") {
+            SectionCard("WAN port and status bar") {
+                var choices by remember(routerId) { mutableStateOf(emptyList<String>()) }
+                LaunchedEffect(routerId) { choices = vm.wanChoices() }
                 val autoLabel = tr("Automatic (default route)")
                 PickerField(
                     label = tr("WAN port"),
                     value = if (wan.isBlank()) autoLabel else wan,
-                    options = listOf("") + ports.map { it.name },
+                    options = listOf("") + choices.ifEmpty { ports.map { it.name } },
                     optionLabel = { if (it.isBlank()) autoLabel else it },
                     onPick = { wan = it; vm.setWanPort(it) }
                 )
                 Text("The dashboard graph shows the traffic of this port.", color = Ui.Muted, fontSize = 12.sp)
+                vm.localConn()?.let { router ->
+                    val store = remember { com.ispmanager.app.data.AppPrefs(context) }
+                    val saved = remember(router.id) { store.displayFor(router.id) }
+                    var mode by remember(router.id) { mutableStateOf(saved.icon) }
+                    var down by remember(router.id) { mutableStateOf(saved.down.toString()) }
+                    var up by remember(router.id) { mutableStateOf(saved.up.toString()) }
+                    PickerField(tr("Status bar icon"), tr(mode.title), WanIcon.entries,
+                        { tr(it.title) }, { mode = it })
+                    Text(tr("Updated every %s seconds with background alerts. Android controls icon placement.", interval), color = Ui.Muted, fontSize = 12.sp)
+                    if (!alertsOn) {
+                        OutlinedButton(onClick = { page = "monitor" }, modifier = Modifier.fillMaxWidth()) {
+                            Text("Enable background alerts")
+                        }
+                    }
+                    Text("WAN usage alerts", fontWeight = FontWeight.Bold)
+                    Text("Set 0 to disable a limit. Two readings at the limit or higher trigger an alert. Two below 90% clear it.", color = Ui.Muted, fontSize = 12.sp)
+                    val numeric = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number)
+                    OutlinedTextField(value = down, onValueChange = { if (it.length <= 7 && it.all(Char::isDigit)) down = it },
+                        label = { Text("Download limit (Mbps)") }, keyboardOptions = numeric,
+                        singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = up, onValueChange = { if (it.length <= 7 && it.all(Char::isDigit)) up = it },
+                        label = { Text("Upload limit (Mbps)") }, keyboardOptions = numeric,
+                        singleLine = true, modifier = Modifier.fillMaxWidth())
+                    Button(onClick = {
+                        store.saveDisplay(router.id, WanDisplay(mode, down.toInt(), up.toInt()))
+                        vm.message.value = tr("Saved")
+                    }, enabled = down.toIntOrNull() != null && up.toIntOrNull() != null, modifier = Modifier.fillMaxWidth()) {
+                        Text("Save display and alerts")
+                    }
+                }
             }
 
                 }
@@ -293,17 +327,22 @@ fun SettingsScreen(vm: AppViewModel, onRouter: () -> Unit, onBack: () -> Unit, o
             }
                 }
                 "monitor" -> {
-                    MenuItem(Icons.Filled.Notifications, "Alert tone", "Choose the network alert sound in Android", {
+            QuietControls(prefs)
+            SectionCard("Alert tone") {
+                com.ispmanager.app.data.AlertLevel.entries.forEach { level ->
+                    MenuItem(Icons.Filled.Notifications, level.label, "Choose the network alert sound in Android", {
                         MonitorService.createChannels(context)
                         val intent = android.content.Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
                             .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)
-                            .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, MonitorService.CHANNEL_ALERTS)
+                            .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, MonitorService.channel(level))
                         try { context.startActivity(intent) }
                         catch (_: android.content.ActivityNotFoundException) {
                             context.startActivity(android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                                 .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName))
                         }
                     })
+                }
+            }
             SectionCard("Background alerts") {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {

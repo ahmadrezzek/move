@@ -13,7 +13,7 @@ private fun secret(bytes: Int) = ByteArray(bytes).also { SecureRandom().nextByte
 
 private fun json(vararg fields: Pair<String, Any>) = JSONObject().apply { fields.forEach { put(it.first, it.second) } }
 
-private suspend fun RouterApi.rows(path: String): List<JSONObject> {
+internal suspend fun RouterApi.rows(path: String): List<JSONObject> {
     val data = JSONArray(call("GET", path))
     return (0 until data.length()).map { data.getJSONObject(it) }
 }
@@ -61,6 +61,33 @@ class RouterSetup(private val session: Session) {
         return app
     }
 
+    internal suspend fun bootstrap(admin: RouterConn, contact: FirstContact): RouterConn {
+        require(SetupRules.localIp(admin.host) && admin.host==contact.host && contact.mode==EntryMode.SSH)
+        check(session.pendingSetup==null)
+        val token=requireNotNull(session.token)
+        val secure=withContext(Dispatchers.IO) {
+            check(ServerApi.licenceTokens(token).length()>0) { "No active licence" }
+            val bound=ServerApi.routers(token).optJSONObject(0)?.getString("serial")
+            check(session.token==token)
+            val (port,pin)=try {
+                CertificateBootstrap.install(admin.host,admin.username,admin.password,contact.key,
+                    bootstrapCommands(secret(5),bound),contact.port)
+            } catch (_:com.jcraft.jsch.JSchException) { error("SSH failed. Check key and credentials.") }
+            val ready=withTimeoutOrNull(18000L) {
+                while(true) {
+                    try {
+                        check(FirstSetup.tlsPin(admin.host,port).equals(pin,true)) { "Saved router certificate mismatch" }
+                        break
+                    } catch (_:java.io.IOException) { delay(600) }
+                }
+                true
+            }
+            check(ready==true) { "Could not verify automatic HTTPS setup" }
+            admin.copy(port=port,useHttps=true,certFingerprint=pin)
+        }
+        return secure
+    }
+
     suspend fun preview(admin: RouterConn): SetupPreview {
         check(session.pendingSetup == null) { "Previous setup needs review before retrying." }
         require(SetupRules.localIp(admin.host)) { "Use a private IPv4 address" }
@@ -79,7 +106,7 @@ class RouterSetup(private val session: Session) {
         if (!enrolled) {
             check(api.rows("/interface/wireguard?.proplist=name").none { it.optString("name") == "wg-isp" } &&
                 api.rows("/system/scheduler?.proplist=name").none { it.optString("name") in
-                    listOf("aramtek-heartbeat", "aramtek-backup", "aramtek-daily") }) { "Existing setup detected" }
+                    listOf("aramtek-heartbeat", "aramtek-backup", "aramtek-daily", "aramtek-backup-bin") }) { "Existing setup detected" }
         }
         if (!admin.useHttps) {
             val svc = api.rows("/ip/service?name=www-ssl").single()
@@ -115,7 +142,14 @@ class RouterSetup(private val session: Session) {
             check(preview(initial) == plan) { "Configuration changed. Preview again." }
             step(1)
             first.createBackup(backup)
-            check(first.listBackupFiles().any { it.name == "$backup.backup" && it.sizeBytes > 0 }) { "Backup not verified" }
+            check(withTimeoutOrNull(15000L) {
+                while (true) {
+                    val names=first.listBackupFiles().filter { it.sizeBytes>0 }.map { it.name }
+                    if ("$backup.backup" in names && "$backup.rsc" in names) break
+                    delay(500)
+                }
+                true
+            }==true) { "Backup not verified" }
             step(2)
             if (!initial.useHttps) {
                 val svc = first.rows("/ip/service?name=www-ssl").single()
@@ -124,9 +158,19 @@ class RouterSetup(private val session: Session) {
                     "key-usage" to "digital-signature,key-encipherment,tls-server,key-cert-sign,crl-sign"))
                 first.call("POST", "/certificate/sign", json("numbers" to cert, "name" to cert))
                 val path = "/ip/service/" + svc.getString(".id")
-                rollback.add { first.call("PATCH", path, json("disabled" to "true", "certificate" to "none")) }
-                first.call("PATCH", path, json("certificate" to cert, "disabled" to "false"))
-                address = initial.copy(useHttps = true, port = svc.getInt("port"))
+                val pin=withTimeoutOrNull(30000L) {
+                    var raw=""
+                    while (!raw.matches(Regex("[a-fA-F0-9]{64}"))) {
+                        delay(500)
+                        raw=first.rows("/certificate?name=$cert").single().optString("fingerprint").replace(":","")
+                    }
+                    raw.chunked(2).joinToString(":")
+                } ?: error("Could not verify automatic HTTPS setup")
+                val previous=svc.optString("address")
+                val allowed=previous.ifBlank { "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16" }
+                rollback.add { first.call("PATCH", path, json("disabled" to "true", "certificate" to "none", "address" to previous)) }
+                first.call("PATCH", path, json("certificate" to cert, "disabled" to "false", "address" to allowed))
+                address = initial.copy(useHttps = true, port = svc.getInt("port"),certFingerprint=pin)
                 api = RouterApi(address)
             }
             check(api.identity().first == plan.serial)
@@ -203,7 +247,7 @@ class RouterSetup(private val session: Session) {
                 }
             }
             if (e is CancellationException) throw e
-            val reason = if (e is IllegalStateException || e is IllegalArgumentException) tr(e.message.orEmpty()) else tr("Setup failed")
+            val reason = if (e is IllegalStateException || e is IllegalArgumentException || e is RouterException) tr(e.message.orEmpty()) else tr("Setup failed")
             val result = if (incomplete) "Review router and server before retrying" else "Changes reverted"
             throw RouterException(reason + " · " + tr(result) + " · " + backup)
         }

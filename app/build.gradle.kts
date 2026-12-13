@@ -35,8 +35,19 @@ android {
         }
     }
 
+    defaultConfig { manifestPlaceholders["ispLabel"] = "ISP Manager" }
     buildTypes {
-        if (providers.gradleProperty("preview41").isPresent) {
+        if (providers.gradleProperty("preview44").isPresent) {
+            getByName("debug") {
+                applicationIdSuffix = ".preview44"
+                manifestPlaceholders["ispLabel"] = "ISP Manager 4.4"
+            }
+        } else if (providers.gradleProperty("preview43").isPresent) {
+            getByName("debug") {
+                applicationIdSuffix = ".preview43"
+                manifestPlaceholders["ispLabel"] = "ISP Manager 4.3"
+            }
+        } else if (providers.gradleProperty("preview41").isPresent) {
             getByName("debug") { applicationIdSuffix = ".preview41" }
         }
         release {

@@ -314,7 +314,6 @@ private fun Content(vm: AppViewModel, screen: Screen, go: (Screen) -> Unit, netT
                         onBack = { go(settingsBack) },
                         onActivity = { go(Screen.Activity) },
                         onApiGuide = { go(Screen.ApiGuide) },
-                        onAddRouter = { go(Screen.AddRouter) },
                         onRouters = { go(Screen.Routers) },
                         onChangeAccess = { go(Screen.Home); vm.leave() }
                     )

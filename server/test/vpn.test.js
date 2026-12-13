@@ -189,7 +189,7 @@ describe('registering a phone', () => {
     const first = await c.register(key(12));
     assert.equal(first.status, 200, JSON.stringify(first.body));
     assert.match(first.body.tunnel_ip, /^10\.99\.200\.\d+$/);
-    assert.equal(first.body.allowed_ips, '10.99.0.0/16');
+    assert.equal(first.body.allowed_ips, c.router.tunnel_ip + '/32');
     assert.equal(wg.peers.get(key(12)).tunnelIp, first.body.tunnel_ip);
     const again = await c.register(key(12));
     assert.equal(again.body.tunnel_ip, first.body.tunnel_ip);

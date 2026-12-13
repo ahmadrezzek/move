@@ -62,7 +62,7 @@ fun PaymentsScreen(vm: AppViewModel, onOpenSub: (String) -> Unit) {
     val context = LocalContext.current
     val today = LocalDate.now()
 
-    val active = subs.filter { !it.disabled }
+    val active = subs.filter { !it.disabled && it.info.term == null }
     fun fee(s: Subscriber) = s.info.net ?: 0.0
     fun paidIn(s: Subscriber, d: LocalDate) = s.info.isPaid(d.year, d.monthValue) == true
 
@@ -113,6 +113,9 @@ fun PaymentsScreen(vm: AppViewModel, onOpenSub: (String) -> Unit) {
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            if ("ledgerCloud" in LocalAccess.current.flags) LedgerStatus(vm)
+            TermSummary(subs, onOpenSub)
+            Text("Monthly accounts", fontWeight = FontWeight.Bold)
             val cutoff = vm.cutoffList()
             var confirmCut by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
             if (cutoff.isNotEmpty()) {
@@ -221,13 +224,13 @@ fun PaymentsScreen(vm: AppViewModel, onOpenSub: (String) -> Unit) {
                         context,
                         ReportData(
                             title = tr(today.month.getDisplayName(TextStyle.FULL, Locale.ENGLISH)) + " " + today.year,
-                            total = subs.size,
-                            online = subs.count { it.online },
+                            total = active.size,
+                            online = active.count { it.online },
                             paid = paidCount,
                             unpaid = unpaid.size,
                             collected = collected,
                             expected = expected,
-                            sectors = sectorsList.map { sc -> sectorTitle(sc.num, sc.name) to subs.count { it.info.sector == sc.num } },
+                            sectors = sectorsList.map { sc -> sectorTitle(sc.num, sc.name) to active.count { it.info.sector == sc.num } },
                             months = months.mapIndexed { i, d -> tr(d.month.getDisplayName(TextStyle.SHORT, Locale.ENGLISH)) to totals[i] }
                         )
                     )

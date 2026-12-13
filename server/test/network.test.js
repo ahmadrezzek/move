@@ -4,7 +4,6 @@ import { createApp } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
 import { openDb } from '../src/db.js';
 import { NoneAdapter } from '../src/wg.js';
-import { expirePhones } from '../src/network.js';
 import { nowIso, sha256 } from '../src/util.js';
 
 async function setup(t) {
@@ -36,7 +35,7 @@ async function setup(t) {
       body: JSON.stringify(data),
     });
   }
-  return { db, wg, call, cfg };
+  return { db, wg, call, cfg, vpnAccess: server.vpnAccess };
 }
 
 const record = { serial: 'SERIAL1', name: 'backup1', reason: 'manual', rsc: '/ip pool\nadd name=private-test' };
@@ -58,13 +57,13 @@ test('snapshots are encrypted, repeatable and isolated by account', async t => {
 });
 
 test('phone routes use one router and expiry removes the peer', async t => {
-  const { db, wg, call } = await setup(t);
+  const { db, wg, call, vpnAccess } = await setup(t);
   const register = id => call(id, '/account/vpn', 'POST', vpn);
   assert.equal((await (await register(1)).json()).allowed_ips, '10.99.0.2/32');
   assert.equal((await register(2)).status, 409);
   assert.equal(wg.peers.size, 1);
   db.exec("UPDATE licences SET status='expired' WHERE account_id=1");
-  await expirePhones(db, wg);
+  await vpnAccess.sweep();
   assert.equal(wg.peers.size, 0);
   assert.equal((await register(1)).status, 403);
 });
@@ -94,7 +93,7 @@ test('deletion verifies email and confirmation, blocks tokens on hub failure and
   assert.equal((await erase('DELETE')).status, 200);
   assert.equal(wg.peers.size, 0);
   assert.equal(db.prepare('SELECT COUNT(*) n FROM snapshots').get().n, 0);
-  assert.equal(db.prepare("SELECT COUNT(*) n FROM audit WHERE action='account.delete'").get().n, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM audit WHERE action='account.deleted'").get().n, 1);
   assert.equal((await call(2, '/account')).status, 200);
 });
 
@@ -127,7 +126,7 @@ test('owner notifications are private, incremental and deleted with their accoun
 test('Linux gateway limits each phone to its router and configured LAN', async () => {
   const { LinuxAdapter } = await import('../src/linux-wg.js');
   const commands = [];
-  const cfg = loadConfig({ WG_ADAPTER: 'linux', ROUTER_LANS: '{"SERIAL1":"192.168.88.0/24"}' });
+  const cfg = loadConfig({ WG_ADAPTER: 'linux', VPN_BASE: '10.9.0.0', TUNNEL_BASE: '10.8.0.0', ROUTER_LANS: '{"SERIAL1":"192.168.88.0/24"}' });
   const adapter = new LinuxAdapter(cfg, async (bin, args) => {
     commands.push([bin, ...args].join(' '));
     if (args.includes('-C') && args.includes('-s')) throw new Error('not yet registered');
@@ -209,4 +208,78 @@ test('certificate setup checks the port and makes the backup before enabling res
   for (const bad of [{ port: 80 }, { ip: '0.0.0.0' }, { ip: '10.0.0.1; bad' }]) {
     assert.equal((await call(1, url, 'POST', { ...params, ...bad })).status, 400);
   }
+});
+
+test('renamed imports reuse encrypted content, enforce retention and separate formats', async t => {
+  const {db,call,cfg}=await setup(t);
+  cfg.routerBackupKeep=1;
+  const submit=async data=>(await call(1,'/account/snapshots','POST',data)).json();
+  const initial=await submit(record);
+  assert.equal((await submit({...record,name:'copy'})).id,initial.id);
+  assert.equal((await call(1,'/account/files/'+initial.id)).status,404);
+  assert.equal((await call(0,'/owner/api/accounts/1/files/'+initial.id)).status,404);
+  const next=await submit({...record,rsc:record.rsc+'2'});
+  assert.notEqual(next.id,initial.id);
+  assert.equal((await call(1,'/account/snapshots/'+initial.id)).status,404);
+  assert.equal(db.prepare('SELECT count(*) n FROM device_files').get().n,1);
+  const result=await call(1,'/account/snapshots/'+next.id);
+  assert.equal(result.headers.get('cache-control'),'no-store');
+  assert.equal((await result.json()).rsc,record.rsc+'2');
+});
+
+test('managed phones serialize concurrent registrations and revoke only a removed device', async t => {
+  const {db,call,wg,vpnAccess}=await setup(t);
+  const connect=async ()=>(await call(1,'/account/vpn','POST',{managed:true})).json();
+  const [one,two]=await Promise.all([connect(),connect()]);
+  assert.ok(one.private_key);
+  assert.equal(one.private_key,two.private_key);
+  assert.equal(wg.peers.size,1);
+  db.prepare("INSERT INTO devices(account_id,client_id,name,token_hash,created_at,last_seen) VALUES(1,'second','second',?,?,?)")
+    .run(sha256('token3'),nowIso(),nowIso());
+  const other=await (await call(3,'/account/vpn','POST',{managed:true})).json();
+  assert.ok(other.private_key);
+  assert.notEqual(other.private_key,one.private_key);
+  assert.equal(wg.peers.size,2);
+  db.prepare("DELETE FROM devices WHERE client_id='second'").run();
+  await vpnAccess.sweep();
+  assert.equal(wg.peers.size,1);
+  assert.equal((await connect()).private_key,one.private_key);
+  assert.equal((await call(3,'/account/vpn','POST',{managed:true})).status,401);
+});
+
+test('deletion emits a single anonymous audit event and private inbox is cleared', async t => {
+  const {db,call}=await setup(t);
+  assert.equal((await call(0,'/owner/api/accounts/1/notifications','POST',{message:'private sample'})).status,201);
+  assert.equal((await call(0,'/owner/api/accounts/1','DELETE',{confirm:true,email:'1@example.org'})).status,200);
+  assert.equal(db.prepare('SELECT count(*) n FROM audit WHERE account_id=1').get().n,0);
+  const rows=db.prepare("SELECT account_id,detail FROM audit WHERE action IN ('account.delete','account.deleted')").all();
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].account_id,null);
+  assert.equal(rows[0].detail,'#1');
+});
+
+test('invalid monitor events are rejected without blocking later legitimate activity', async t=>{
+  const {call}=await setup(t);
+  const time=Date.now();
+  for (const item of [{kind:'router_up',time,password:'hidden'},{kind:'arbitrary',time},{kind:'router_down',time:-1}])
+    assert.equal((await call(1,'/account/events','POST',{events:[item]})).status,400);
+  const events=[{time,kind:'router_down'},{time,kind:'router_up'}];
+  assert.equal((await call(1,'/account/events','POST',{events})).status,200);
+  assert.equal((await (await call(1,'/account/activity')).json()).length,2);
+});
+
+test('Linux adapter selection starts phone access closed and limits grants to router IPs',async()=>{
+  const {createAdapter}=await import('../src/wg.js');
+  const cfg=loadConfig({WG_ADAPTER:'linux',ROUTER_LANS:'{"SERIAL1":"192.168.88.0/24"}'});
+  assert.equal(cfg.wgFirewall,true);
+  const hub=createAdapter(cfg);
+  const commands=[];
+  hub.run=async (bin,args)=>commands.push([bin,...args].join(' '));
+  await hub.addPeer({phone:true,publicKey:vpn.public_key,tunnelIp:'10.99.200.2'});
+  assert.ok(commands.some(c=>c.endsWith('-j DROP')));
+  assert.ok(!commands.some(c=>c.endsWith('ACCEPT')));
+  await hub.setAccess({from:'10.99.200.2',to:['10.99.0.2']});
+  assert.ok(commands.some(c=>c.includes('-d 10.99.0.2/32 -j ACCEPT')));
+  assert.ok(!commands.some(c=>c.includes('192.168.88.0')));
+  await assert.rejects(hub.setAccess({from:'10.99.200.2',to:['10.99.0.0/16']}));
 });

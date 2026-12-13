@@ -32,6 +32,9 @@
   }
 
   function showLogin(note) {
+    healthRequestNumber++;
+    $('#healthPanel').replaceChildren();
+    $('#healthPanel').classList.add('hidden');
     plansRequest++; selectedAccount=undefined; $('#tab-plans').replaceChildren();
     $('#app').classList.add('hidden');
     $('#login').classList.remove('hidden');
@@ -223,9 +226,29 @@
     try {
       const rows = await api('GET', '/accounts');
       const box = $('#accounts');
-      box.replaceChildren();
-      if (!rows.length) box.append(el('p', { class: 'muted', text: 'لا توجد حسابات بعد.' }));
-      for (const a of rows) box.append(accountCard(a));
+      const state = a => a.disabled ? 'معطّل' : !a.activated_at ? 'بانتظار التفعيل' :
+        a.licences.some(l=>l.active) ? 'مرخّص' : 'بلا ترخيص فعّال';
+      const search = $('#accountSearch'), filter = $('#accountState');
+      $('#overview').replaceChildren(...Array.from(filter.options, o =>
+        el('div', {}, o.value || 'إجمالي الحسابات', el('strong', {text: rows.filter(a=>!o.value || state(a)===o.value).length}))));
+      function draw() {
+        const q = search.value.trim().toLowerCase();
+        const list = rows.filter(a => (!filter.value || state(a)===filter.value) &&
+          [a.id,a.email,a.phone,a.network_name,a.full_name,...a.licences.map(l=>l.serial)].join(' ').toLowerCase().includes(q));
+        $('#matches').textContent = list.length + ' نتيجة';
+        let visible = 0;
+        box.replaceChildren();
+        const more = el('button',{text:'عرض المزيد'});
+        more.onclick = () => {
+          more.remove();
+          for (const a of list.slice(visible,visible+30)) box.append(accountCard(a));
+          visible += 30;
+          if (visible < list.length) box.append(more);
+        };
+        more.onclick();
+      }
+      search.oninput = filter.onchange = draw;
+      draw();
     } catch (err) {
       say(err.message, true);
     }
@@ -278,17 +301,35 @@
         const url = '/accounts/' + a.id;
         const data = await api('GET', url);
         content.replaceChildren();
+        const line = text => el('div', {text});
+        const stamp = ts => ts ? when(ts) : '—';
+        const record = (...children) => el('div',{class:'record'}, ...children);
+        content.append(record(line('التسجيل ' + stamp(a.created_at) + ' · التفعيل ' + stamp(a.activated_at)),
+          line('الباقة الحالية · ' + (data.plan || 'لا توجد باقة فعالة')),
+          line('صلاحيات الباقة · ' + (data.permissions.join('، ') || 'لا توجد صلاحيات'))));
+        content.append(record(el('strong',{text:'الأجهزة المسجّلة · ' + data.devices.length}),
+          ...data.devices.map(d=>line(d.name+' · أضيف في '+stamp(d.created_at)+' · آخر نشاط '+stamp(d.last_seen))),
+          line('اتصالات VPN المسجلة · '+data.peers.length),
+          ...data.peers.map(p=>line(p.tunnel_ip+' · '+(p.on_hub?'مضاف إلى المركزي':'غير مضاف')+' · '+stamp(p.created_at)))));
         if (!data.routers.length) content.append(el('p', { text: 'لا يوجد راوتر مسجل' }));
         for (const r of data.routers) {
           content.append(el('div', { class: 'row' },
             el('strong', { text: r.name + ' · ' + (r.serial || r.id) }),
             el('span', { class: r.online ? 'ok' : 'bad', text: r.online ? 'متصل' : 'غير متصل' }),
-            el('span', { text: 'آخر ظهور ' + (r.last_seen ? when(r.last_seen) : '—') }), backupsButton(r)));
+            el('span', { text: 'آخر ظهور ' + (r.last_seen ? when(r.last_seen) : '—')  }), historyButton(r), backupsButton(r)));
+          content.append(record(line('عنوان النفق '+r.tunnel_ip+' · زمن الاستجابة '+(r.latency_ms == null?'—':r.latency_ms+' ms')),
+            line('المعالج والذاكرة · '+healthCell(r)), line('آخر فحص للنسخ · '+stamp(r.backup_checked_at)),
+            ...['rsc','backup'].map(kind=>{
+              const b=r.archives.find(x=>x.kind===kind);
+              return line(kind.toUpperCase()+' · '+(b ? b.copies+' نسخة · '+(b.bytes/1048576).toFixed(2)+' MiB · آخر نسخة '+stamp(b.latest) : 'لا توجد نسخ'));
+            })));
         }
         const log = el('ol', { class: 'activity-list' });
-        for (const e of data.activity) log.append(el('li', {
+        const appendEvents = events => { for (const e of events) log.append(el('li', {
           text: [when(e.at), e.actor === 'app' ? 'التطبيق' : e.actor, e.actor === 'app' ? '' : e.action, e.detail].filter(Boolean).join(' · '),
         }));
+        };
+        appendEvents(data.activity);
         const del = el('button', { class: 'danger', text: 'حذف الحساب نهائياً' });
         del.onclick = async () => {
           if (!confirm('سيُحذف الحساب والتراخيص والنسخ والسجل نهائياً. قد تبقى بيانات في نسخ الخادم الدورية حتى استبدالها. متابعة؟')) return;
@@ -303,7 +344,30 @@
             await loadAccounts();
           } catch (err) { say(err.message, true); del.disabled = false; }
         };
-        content.append(el('h3', { text: 'آخر الإجراءات (' + data.activity.length + ')' }), log, del);
+        const query = el('input',{type:'search',placeholder:'بحث في السجل المعروض','aria-label':'بحث في سجل العميل'});
+        query.oninput = () => {
+          for (const li of log.children) li.hidden = !li.textContent.toLowerCase().includes(query.value.trim().toLowerCase());
+        };
+        const older = el('button',{class:'ghost',text:'إجراءات أقدم'});
+        const title = el('h3');
+        let cursor = data.activity.at(-1)?.id;
+        function refresh() {
+          title.textContent = 'سجل الإجراءات ('+ log.children.length +' من '+data.total+')';
+          older.hidden = !cursor || log.children.length >= data.total;
+          query.oninput();
+        }
+        older.onclick = async () => {
+          older.disabled=true;
+          try {
+            const next=await api('GET',url+'?before='+cursor);
+            appendEvents(next.activity);
+            cursor=next.activity.at(-1)?.id;
+            refresh();
+          } catch(err) { say(err.message,true); }
+          finally { older.disabled=false; }
+        };
+        refresh();
+        content.append(title,query,log,older,del);
       } catch (err) { content.textContent = err.message; }
     });
     card.append(panel);
@@ -426,6 +490,59 @@
     return btn;
   }
 
+  let healthRequestNumber=0;
+  function historyButton(router) {
+    const button=el('button',{class:'ghost',text:'سجل الاتصال'});
+    button.onclick=async()=>{
+      if ($("#tab-routers").classList.contains("hidden")) $("nav button[data-tab=routers]").click();
+      const panel=$('#healthPanel');
+      const request=++healthRequestNumber;
+      panel.classList.remove('hidden');
+      panel.textContent='جارٍ تحميل القياسات…';
+      panel.scrollIntoView({block:'start'});
+      try {
+        const h=await api('GET','/routers/'+router.id+'/health');
+        if(request!==healthRequestNumber) return;
+        const close=el('button',{class:'ghost',text:'إغلاق'});
+        close.onclick=()=>{panel.classList.add('hidden'); panel.replaceChildren();};
+        const title=el('h2',{text:'سجل الاتصال · '+router.network_name+' · '+router.serial});
+        const labels=['Google','الخادم','البوابة','الوجهة الرابعة'];
+        const status=h.pending?'بانتظار أول قياس':!h.enabled?'غير مفعّلة':h.stale?'لم تصل قياسات حديثة':'تصل القياسات';
+        const summary=el('p',{class:h.stale?'bad':'ok',text:status+' · '+h.count+' دقيقة مسجلة خلال ٢٤ ساعة'});
+        const view=el('div',{class:'table-wrap'});
+        const tabs=el('div',{class:'chips'});
+        const hourly=el('button',{text:'آخر ٢٤ ساعة',class:'ghost'});
+        const daily=el('button',{text:'ملخص ٣٠ يوماً',class:'ghost'});
+        tabs.append(hourly,daily);
+        const fmt=v=>v==null?'—':(v.ms==null?'بلا رد':v.ms+' ms')+' · '+v.loss+'%';
+        function render(day){
+          hourly.setAttribute('aria-pressed',String(!day)); daily.setAttribute('aria-pressed',String(day));
+          const table=el('table'), body=el('tbody');
+          const row=(tag,arr)=>el('tr',{},...arr.map(text=>el(tag,{text})));
+          table.append(row('th',day?['اليوم UTC','الوجهة','الحزم المرسلة','الزمن والفقد']:['وقت القياس التقريبي',...labels,'عنوان الرابعة']),body);
+          view.replaceChildren(table);
+          const data=day?h.daily:h.rows;
+          if(!data.length) {view.textContent='لا توجد عينات في هذه الفترة.';return;}
+          let index=0;
+          const more=el('button',{class:'ghost',text:'عرض المزيد'});
+          function append(){
+            for(const r of data.slice(index,index+60)) {
+              body.append(row('td',day?[new Date(r.at).toISOString().slice(0,10),r.label||labels[r.destination],r.sent,fmt(r)]:
+                [new Date(r.at).toLocaleString('ar'),...r.values.map(fmt),r.target||'—']));
+            }
+            index+=60;
+            if(index>=data.length) more.remove();
+          }
+          more.onclick=append; view.append(more); append();
+        }
+        hourly.onclick=()=>render(false);daily.onclick=()=>render(true);
+        panel.replaceChildren(el('div',{class:'row'},title,close),summary,tabs,
+          el('p',{class:'muted',text:'— تعني أن القياس غير متاح. الدقائق التي لم تصل إلى الخادم لا تُحسب فقداً للحزم.'}),view);
+        render(false);
+      } catch(e) {if(request===healthRequestNumber) panel.textContent=e.message;}
+    };
+    return button;
+  }
   function healthCell(r) {
     const parts = [];
     if (r.cpu != null) parts.push(`${r.cpu}%`);
@@ -448,7 +565,7 @@
         el('td', { text: r.last_seen ? new Date(r.last_seen).toLocaleString('ar') : 'لم يتصل بعد' }),
         el('td', { text: r.latency_ms != null ? `${r.latency_ms} ms` : '—' }),
         el('td', { text: healthCell(r) }),
-        el('td', {}, el('div', { class: 'row' }, backupsButton(r), deleteRouterButton(r))),
+        el('td', {}, el('div', { class: 'row' }, historyButton(r), backupsButton(r), deleteRouterButton(r))),
       )));
     } catch (err) { say(err.message, true); }
   }
@@ -603,6 +720,7 @@
       bk.to = rscs[0]?.id ?? null;
       bk.from = rscs[1]?.id ?? null;
       $('#backupTitle').textContent = `نسخ الراوتر ${r.serial ?? r.id} — ${r.network_name}`;
+      $("#archivePolicy").textContent = "حد الاحتفاظ · RSC "+data.keep+" · BACKUP "+data.keep_binary+" · آخر فحص "+(data.checked_at ? when(data.checked_at) : "—");
       $('#backupPanel').classList.remove('hidden');
       renderBackupList();
       $('#diffBox').replaceChildren();

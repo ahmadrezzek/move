@@ -34,6 +34,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.DisposableEffect
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import androidx.compose.runtime.rememberCoroutineScope
+import com.ispmanager.app.data.RouterApi
+import com.ispmanager.app.data.openDevice
+import com.ispmanager.app.data.closeDevice
 import com.ispmanager.app.data.tr
 import com.ispmanager.app.data.formatBps
 import android.content.Intent
@@ -73,6 +78,7 @@ fun DetailScreen(vm: AppViewModel, id: String, onBack: () -> Unit, onEdit: () ->
     val context = LocalContext.current
     val s = subs.firstOrNull { it.id == id }
 
+    val devicePage = rememberDevicePage(vm)
     var confirmDelete by remember { mutableStateOf(false) }
     var extendDialog by remember { mutableStateOf(false) }
     var receiptFor by remember { mutableStateOf<List<Pair<Int, Int>>?>(null) }
@@ -192,10 +198,10 @@ fun DetailScreen(vm: AppViewModel, id: String, onBack: () -> Unit, onEdit: () ->
                         vm.restartConnection(s)
                     }
                     IconAction(Icons.Filled.Router, "Router", Modifier.weight(1f), enabled = s.online) {
-                        openWeb(context, s.address) { vm.message.value = tr("Cannot open the page.") }
+                        devicePage(s.address)
                     }
                     IconAction(Icons.Filled.CellTower, "Sector", Modifier.weight(1f), enabled = sectorOf != null && "network" in LocalAccess.current.flags) {
-                        openWeb(context, sectorOf?.host.orEmpty()) { vm.message.value = tr("Cannot open the page.") }
+                        devicePage(sectorOf?.host.orEmpty())
                     }
                 }
             }
@@ -237,7 +243,7 @@ fun DetailScreen(vm: AppViewModel, id: String, onBack: () -> Unit, onEdit: () ->
                         }
                     }
                     IconAction(Icons.Filled.OpenInBrowser, "Open dish", Modifier.weight(1f), enabled = s.info.dishIp.isNotBlank() && "network" in LocalAccess.current.flags) {
-                        openWeb(context, s.info.dishIp) { vm.message.value = tr("Cannot open the page.") }
+                        devicePage(s.info.dishIp)
                     }
                 }
             }
@@ -322,23 +328,28 @@ fun DetailScreen(vm: AppViewModel, id: String, onBack: () -> Unit, onEdit: () ->
             SectionCard("Complaint report") {
                 Button({ vm.instantReport(s) }, modifier = Modifier.fillMaxWidth()) { Text("Instant subscriber report") }
                 Text("Uses recent traffic or checks the transmitter and dish when offline.", color = Ui.Muted, fontSize = 12.sp)
+                if (s.online) {
                 Text("Technical report", fontWeight = FontWeight.Bold)
                 Text("Measures the real traffic for 2 minutes, checks the line and writes an Arabic report you can send to the subscriber.", color = Ui.Muted, fontSize = 12.sp)
                 Button(
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = s.info.phone.isNotBlank(),
-                    onClick = { vm.runReport(s, if (s.online) 120 else 0) }
-                ) { Text(if (s.online) "Measure 2 min and prepare report" else "Prepare report") }
+                    onClick = { vm.runReport(s, 120) }
+                ) { Text("Measure 2 min and prepare report") }
+                }
                 if (s.info.phone.isBlank()) Text("Add the subscriber's phone number to send the report.", color = Ui.Warn, fontSize = 12.sp)
             }
             val rep by vm.report.collectAsStateWithLifecycle()
             rep?.let { r ->
                 AlertDialog(
                     onDismissRequest = { if (!r.running) vm.clearReport() },
-                    title = { Text("Complaint report") },
+                    title = { Text(if (r.instant) "Instant subscriber report" else "Complaint report") },
                     text = {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.verticalScroll(rememberScrollState())) {
                             when {
+                                r.running && r.instant -> {
+                                    Text("Checking subscriber connection…")
+                                    androidx.compose.material3.LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                }
                                 r.running -> {
                                     Text("Measuring the line. Keep the app open.", fontSize = 13.sp)
                                     androidx.compose.material3.LinearProgressIndicator(progress = { r.progress }, modifier = Modifier.fillMaxWidth())
@@ -382,7 +393,8 @@ fun DetailScreen(vm: AppViewModel, id: String, onBack: () -> Unit, onEdit: () ->
             Feature("billing") {
 
             GroupLabel("Billing")
-            SectionCard(tr("Payments %s", today.year)) {
+            SubscriptionCard(vm,s)
+            if (s.info.term == null) SectionCard(tr("Payments %s", today.year)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         s.info.net?.let { n ->
@@ -446,7 +458,7 @@ fun DetailScreen(vm: AppViewModel, id: String, onBack: () -> Unit, onEdit: () ->
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                if (canBill) Button(
+                if (canBill && s.info.term == null) Button(
                     onClick = {
                         vm.setPaid(s, today.year, today.monthValue, true)
                         receiptFor = listOf(today.year to today.monthValue)
@@ -529,4 +541,58 @@ private fun diagnose(s: Subscriber, dish: DishWatch?, sector: Sector?): Diag {
         dishUp == false -> Diag(tr("dish does not answer ping"), tr("The account is online, so check that the dish IP saved here is correct."), Ui.Warn, Ui.WarnBg)
         else -> Diag(tr("waiting for the first check"), tr("The router has not tested this dish yet."), Ui.Off, Ui.OffBg)
     }
+}
+
+@Composable
+internal fun rememberDevicePage(vm: AppViewModel): (String) -> Unit {
+    val context = LocalContext.current
+    var target by remember(vm.activeConn()?.id) { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    val allowRemote = LocalAccess.current.flags.containsAll(listOf("network", "vpn"))
+    var opening by remember { mutableStateOf(false) }
+    fun failed() { vm.message.value = tr("Cannot open the page.") }
+    fun devicePage(host: String) {
+        if (!vm.external) openWeb(context, host, ::failed)
+        else if (allowRemote && !opening) target = host else failed()
+    }
+    target?.let { ip ->
+        fun connect(tls: Boolean?) {
+            if (opening || !allowRemote || !vm.external) return
+            val conn = vm.activeConn() ?: return failed()
+            val phone = PhoneAccess.phoneIp ?: return failed()
+            opening = true
+            scope.launch {
+                try {
+                    val api = RouterApi(conn)
+                    if (tls == null) {
+                        api.closeDevice(phone)
+                        vm.recordAddon("deviceClose", tr("Temporary web access closed"))
+                        vm.message.value = tr("Temporary web access closed")
+                    } else {
+                        val url = api.openDevice(phone, conn.host, ip, tls)
+                        if (vm.external && vm.activeConn() == conn) {
+                            vm.recordAddon("deviceOpen", tr("Temporary web access enabled"))
+                            openWeb(context, url, ::failed)
+                        }
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (_: Exception) { failed() }
+                finally { opening = false; target = null }
+            }
+        }
+        AlertDialog(onDismissRequest = { if (!opening) target = null },
+            title = { Text(ip) },
+            text = { Column { Text(tr("Allow new web connections from this phone for 30 minutes? HTTP is unencrypted on the LAN."))
+                TextButton(enabled = !opening, onClick = { connect(null) }) {
+                    Text(tr("Close this phone’s temporary access"))
+                }
+            } },
+            confirmButton = { TextButton(enabled = !opening, onClick = { connect(true) }) { Text("HTTPS") } },
+            dismissButton = {
+                TextButton(enabled = !opening, onClick = { target = null }) { Text(tr("Cancel")) }
+                TextButton(enabled = !opening, onClick = { connect(false) }) { Text("HTTP") }
+            })
+    }
+
+    return ::devicePage
 }

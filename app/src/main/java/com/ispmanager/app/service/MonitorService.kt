@@ -1,5 +1,11 @@
 package com.ispmanager.app.service
 
+import com.ispmanager.app.data.WanIcon
+import com.ispmanager.app.data.WanThresholds
+import com.ispmanager.app.data.wanLabel
+import com.ispmanager.app.data.AlertLevel
+import com.ispmanager.app.data.alertLevel
+import com.ispmanager.app.data.OutageTracker
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -78,12 +84,21 @@ class MonitorService : Service() {
         val prefs = MonitorPrefs(this)
         var prev: Snapshot? = null
         var prevConnId: String? = null
+        var tracker = OutageTracker()
+        fun publish(events: List<AlertEvent>) {
+            val elapsed = android.os.SystemClock.elapsedRealtime()
+            val items = events.map { tracker.record(it, elapsed) }
+            log.add(items)
+            items.filter { it.kind in NOTIFY_KINDS || it.kind.startsWith("wan_") }.forEach { notifyEvent(it) }
+        }
         var failures = 0
         var unreachableSent = false
         val usage = UsageStore(this)
         var prevCounters: Map<String, Pair<Long, Long>>? = null
         val appPreferences = AppPrefs(this)
+        val thresholds = WanThresholds()
         var lastSectorRead = 0L
+        var lastBilling = 0L
 
         while (scope.isActive) {
             val conn = try {
@@ -93,24 +108,40 @@ class MonitorService : Service() {
                 null // the encrypted store can fail to open on some phones; try again next round
             }
             if (conn == null) {
+                thresholds.gap()
                 updateOngoing(tr("No router configured"))
             } else {
                 if (conn.id != prevConnId) {
                     prev = null
                     prevCounters = null
                     prevConnId = conn.id
+                    tracker = OutageTracker()
+                    lastBilling = 0L
+                    failures = 0
+                    unreachableSent = false
                 }
                 try {
                     val api = RouterApi(conn)
                     val snap = Monitor.poll(api)
-                    val events = Monitor.diff(prev, snap)
-                    log.add(events)
-                    events.filter { it.kind in NOTIFY_KINDS }.forEach { notifyEvent(it) }
-                    prev = snap
+                    val known = Monitor.retainKnown(prev, snap)
+                    publish(Monitor.diff(prev, known))
+                    tracker.reconcile(snap)
+                    prev = known
                     val total = snap.subs.size
                     WidgetState(this).save(snap.activeNames.distinct().size, total, snap.sectors.count { it.isDown })
                     StatusWidget.refresh(this)
                     prevCounters = sampleUsage(api, usage, prevCounters, com.ispmanager.app.data.Session(this).activityScope + "/" + conn.id)
+                    if (conn.useHttps && !conn.certFingerprint.isNullOrBlank() &&
+                        (lastBilling == 0L || android.os.SystemClock.elapsedRealtime() - lastBilling >= 60000)) {
+                        lastBilling = android.os.SystemClock.elapsedRealtime()
+                        try {
+                            val session = com.ispmanager.app.data.Session(this)
+                            if (session.token != null && "billing" in com.ispmanager.app.ui.cachedAccess(session).flags) {
+                                com.ispmanager.app.data.TermStore(this,session.activityScope,conn.id).periodic(api)
+                            }
+                        } catch (ex: kotlinx.coroutines.CancellationException) { throw ex }
+                        catch (_: Exception) { /* retry on next scheduled check */ }
+                    }
                     maybeBackup(api)
                     maybeSalesReports(api)
                     if (System.currentTimeMillis() - lastSectorRead > 120_000L && !readingSectors) {
@@ -122,26 +153,43 @@ class MonitorService : Service() {
                         }
                     }
                     if (unreachableSent) {
-                        log.add(listOf(AlertEvent(System.currentTimeMillis(), "router_up", listOf(conn.host))))
+                        publish(listOf(AlertEvent(System.currentTimeMillis(), "router_up", listOf(conn.host))))
                     }
                     failures = 0
                     unreachableSent = false
                     val down = snap.sectors.count { it.isDown }
                     val status = if (down > 0) tr("%s sector(s) down", down) else tr("All good · %s sectors up", snap.sectors.size)
+                    val display = appPreferences.displayFor(conn.id)
+                    val port = try {
+                        appPreferences.portFor(conn.id).ifBlank { if (display.needsTraffic) api.defaultRouteInterface().orEmpty() else "" }
+                    } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                    catch (_: Exception) { "" }
                     val traffic = try {
-                        val port = appPreferences.wanPort.takeIf { it.isNotBlank() } ?: api.defaultRouteInterface()
-                        port?.let { api.trafficNow(listOf(it))[it] }
+                        if (port.isBlank() || !display.needsTraffic) null else api.trafficNow(listOf(port))[port]
                     } catch (e: kotlinx.coroutines.CancellationException) { throw e }
                     catch (_: Exception) { null }
-                    updateOngoing(status, traffic)
-                } catch (e: Exception) {
+                    if (port.isBlank()) thresholds.gap()
+                    else for (change in thresholds.sample(conn.id, port, display, traffic)) {
+                        val kind = if (change.high) "wan_high" else "wan_normal"
+                        val event = AlertEvent(System.currentTimeMillis(), kind, listOf(port,
+                            if (change.upload) "↑" else "↓", change.rate.toString(), change.limit.toString()))
+                        publish(listOf(event))
+                    }
+                    val detail = when {
+                        display.icon == WanIcon.OFF -> status
+                        traffic == null -> tr("WAN reading unavailable") + " · " + status
+                        else -> "$port · $status"
+                    }
+                    updateOngoing(detail, traffic, display.icon)
+                } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (e: Exception) {
+                    thresholds.gap()
                     failures++
                     updateOngoing(tr("Cannot reach the router"))
                     if (failures >= 3 && !unreachableSent) {
                         unreachableSent = true
-                        val ev = AlertEvent(System.currentTimeMillis(), "router_down", listOf(e.message.orEmpty().take(120)))
-                        log.add(listOf(ev))
-                        notifyEvent(ev)
+                        val ev = AlertEvent(System.currentTimeMillis(), "router_down", listOf(conn.host))
+                        publish(listOf(ev))
                     }
                 }
             }
@@ -230,8 +278,15 @@ class MonitorService : Service() {
             tr("Broadband: %s payments, $%s", bb.size, f(bb.sumOf { it.amount }))
     }
 
+    private fun notification(level: AlertLevel): NotificationCompat.Builder {
+        val silent = MonitorPrefs(this).quiet.silent(level)
+        return NotificationCompat.Builder(this, if (silent) CHANNEL_QUIET else channel(level))
+            .setSilent(silent)
+            .setPriority(if (silent) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_DEFAULT)
+    }
+
     private fun sendReport(title: String, text: String, id: Int) {
-        val n = NotificationCompat.Builder(this, CHANNEL_ALERTS)
+        val n = notification(AlertLevel.Info)
             .setSmallIcon(R.drawable.ic_notify)
             .setContentTitle(title)
             .setContentText(text.replace("\n", " · "))
@@ -269,11 +324,7 @@ class MonitorService : Service() {
     // Rounded WAN download in Mbps. Android decides how much room the status icon gets.
     private fun rateIcon(rx: Long): android.graphics.drawable.Icon {
         val bitmap = android.graphics.Bitmap.createBitmap(96, 96, android.graphics.Bitmap.Config.ARGB_8888)
-        val label = when {
-            rx >= 1_000_000_000 -> "1G+"
-            rx in 1..999_999 -> "<1"
-            else -> (rx / 1_000_000).toString()
-        }
+        val label = wanLabel(rx)
         val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
             color = android.graphics.Color.WHITE
             typeface = android.graphics.Typeface.DEFAULT_BOLD
@@ -285,14 +336,15 @@ class MonitorService : Service() {
         return android.graphics.drawable.Icon.createWithBitmap(bitmap)
     }
 
-    private fun ongoing(text: String, rates: Pair<Long, Long>? = null): Notification =
+    private fun ongoing(text: String, rates: Pair<Long, Long>? = null, mode: WanIcon = WanIcon.DOWN): Notification =
         Notification.Builder(this, CHANNEL_MONITOR)
             .apply {
-                if (rates == null) {
+                if (rates == null || mode == WanIcon.OFF) {
                     setSmallIcon(R.drawable.ic_notify)
                     setContentTitle("ISP Manager")
                 } else {
-                    setSmallIcon(rateIcon(rates.first))
+                    val speed = mode.value(rates)
+                    if (speed == null) setSmallIcon(R.drawable.ic_notify) else setSmallIcon(rateIcon(speed))
                     setContentTitle("WAN ↓ " + com.ispmanager.app.data.formatBps(rates.first) +
                         "  ↑ " + com.ispmanager.app.data.formatBps(rates.second))
                 }
@@ -303,40 +355,47 @@ class MonitorService : Service() {
             .setContentIntent(contentIntent())
             .build()
 
-    private fun updateOngoing(text: String, rates: Pair<Long, Long>? = null) {
-        getSystemService(NotificationManager::class.java).notify(ONGOING_ID, ongoing(text, rates))
+    private fun updateOngoing(text: String, rates: Pair<Long, Long>? = null, mode: WanIcon = WanIcon.DOWN) {
+        getSystemService(NotificationManager::class.java).notify(ONGOING_ID, ongoing(text, rates, mode))
     }
 
     private fun notifyEvent(e: AlertEvent) {
-        val n = NotificationCompat.Builder(this, CHANNEL_ALERTS)
+        val n = notification(alertLevel(e.kind))
             .setSmallIcon(R.drawable.ic_notify)
             .setColor(android.graphics.Color.parseColor(com.ispmanager.app.data.alertLevel(e.kind).accent))
             .setContentTitle(eventTitle(e))
             .setContentText(eventDetail(e))
             .setStyle(NotificationCompat.BigTextStyle().bigText(eventDetail(e)))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .setContentIntent(contentIntent())
             .build()
         try {
             getSystemService(NotificationManager::class.java)
-                .notify((System.currentTimeMillis() % 100000).toInt() + 10, n)
+                .notify(if (e.kind.startsWith("wan_")) (if (e.args[1] == "↑") 110002 else 110001) else nextAlertId.getAndIncrement(), n)
         } catch (ex: SecurityException) {
             // Notification permission was denied; the event is still in the log.
         }
     }
 
     companion object {
-        const val CHANNEL_ALERTS = "alerts"
+        private val nextAlertId = java.util.concurrent.atomic.AtomicInteger(200000 + (System.currentTimeMillis() % 10000000).toInt())
+        private const val CHANNEL_QUIET = "alerts_quiet"
+        fun channel(level: AlertLevel) = if (level == AlertLevel.Critical) "alerts" else "alerts_" + level.name.lowercase()
         const val CHANNEL_MONITOR = "monitor"
         private const val ONGOING_ID = 1
 
         fun createChannels(context: Context) {
             if (Build.VERSION.SDK_INT < 26) return
             val nm = context.getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_ALERTS, tr("Network alerts"), NotificationManager.IMPORTANCE_HIGH)
-            )
+            AlertLevel.entries.forEach { level ->
+                val importance = if (level == AlertLevel.Critical || level == AlertLevel.Warning)
+                    NotificationManager.IMPORTANCE_HIGH else NotificationManager.IMPORTANCE_DEFAULT
+                nm.createNotificationChannel(NotificationChannel(channel(level), tr(level.label), importance))
+            }
+            nm.createNotificationChannel(NotificationChannel(CHANNEL_QUIET, tr("Quiet hours"), NotificationManager.IMPORTANCE_LOW).apply {
+                setSound(null, null)
+                enableVibration(false)
+            })
             nm.createNotificationChannel(
                 NotificationChannel(CHANNEL_MONITOR, tr("Monitoring status"), NotificationManager.IMPORTANCE_LOW)
             )

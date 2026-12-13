@@ -5,7 +5,7 @@
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadConfig } from '../src/config.js';
-import { openDb } from '../src/db.js';
+import { openDb, importClientHistory } from '../src/db.js';
 import { NoneAdapter } from '../src/wg.js';
 import { createApp } from '../src/app.js';
 import { createOwner } from '../src/owner.js';
@@ -134,6 +134,29 @@ describe('owner actions', () => {
     assert.equal(acc.licences.length, 1);
     assert.equal(acc.licences[0].serial, null);
     assert.equal(acc.licences[0].active, true);
+  });
+
+  test('merged account file isolates secrets, imports once and pages by ID', async () => {
+    const at = new Date().toISOString();
+    db.exec('CREATE TABLE client_actions(id INTEGER PRIMARY KEY,account_id INTEGER,event_id TEXT,at TEXT,action TEXT,label TEXT)');
+    db.prepare("INSERT INTO client_actions VALUES(1,?,'unique01',?,'speed.update','private-label')").run(accountId,at);
+    importClientHistory(db);
+    importClientHistory(db);
+    db.prepare("INSERT INTO devices(account_id,client_id,name,token_hash,created_at,last_seen) VALUES(?,'private-key','Demo phone','private-token',?,?)").run(accountId,at,at);
+    db.prepare("INSERT INTO vpn_peers(account_id,public_key,tunnel_ip,created_at) VALUES(?,'private-peer','10.99.201.9',?)").run(accountId,at);
+    const url='/owner/api/accounts/'+accountId;
+    const r = await call('GET',url,undefined,withCookie());
+    assert.equal(r.status,200,r.text);
+    assert.equal(r.body.activity.filter(e=>e.action==='app.speed.update').length,1);
+    assert.ok(r.body.permissions.length);
+    assert.equal(r.body.devices[0].name,'Demo phone');
+    assert.equal(r.body.peers[0].tunnel_ip,'10.99.201.9');
+    assert.doesNotMatch(r.text,/private-|token_hash|public_key/);
+    const next = await call('GET',url+'?before='+r.body.activity[0].id,undefined,withCookie());
+    assert.deepEqual(next.body.activity,r.body.activity.slice(1));
+    db.prepare("DELETE FROM audit WHERE account_id=? AND action='app.speed.update'").run(accountId);
+    db.prepare('DELETE FROM vpn_peers WHERE account_id=?').run(accountId);
+    db.prepare('DELETE FROM devices WHERE account_id=?').run(accountId);
   });
 
   test('extend the licence', async () => {

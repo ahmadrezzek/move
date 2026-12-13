@@ -41,10 +41,13 @@ private fun buildConfig(privateKey: String, info: JSONObject): Config {
 }
 
 internal object PhoneAccess {
+    @Volatile var phoneIp: String? = null
+        private set
     private var backend: GoBackend? = null
     private fun backend(context: android.content.Context) = backend ?: GoBackend(context.applicationContext).also { backend = it }
 
     suspend fun stop(context: android.content.Context) = withContext(Dispatchers.IO) {
+        phoneIp = null
         val engine = backend(context)
         if (engine.getState(PhoneTunnel) != Tunnel.State.DOWN) engine.setState(PhoneTunnel, Tunnel.State.DOWN, null)
     }
@@ -71,11 +74,13 @@ internal object PhoneAccess {
                 val pair = session.vpnPrivateKey?.let { KeyPair(com.wireguard.crypto.Key.fromBase64(it)) } ?: KeyPair()
                 val info = ServerApi.registerVpn(token, pair.publicKey.toBase64())
                 session.vpnPrivateKey = pair.privateKey.toBase64()
+                // Keep a single destination even with earlier servers returning a broader network.
                 info.put("allowed_ips", "$ip/32")
                 val config = buildConfig(pair.privateKey.toBase64(), info)
                 backend(context).setState(PhoneTunnel, Tunnel.State.UP, config)
                 val remote = local.copy(host = ip)
                 check(RouterApi(remote).identity().first == serial) { "Router identity mismatch" }
+                phoneIp = info.getString("tunnel_ip")
                 remote
             }
         } catch (e: Exception) {

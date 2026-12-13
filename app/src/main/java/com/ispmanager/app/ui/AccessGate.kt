@@ -1,4 +1,7 @@
 package com.ispmanager.app.ui
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
@@ -43,9 +46,12 @@ fun AccessGate(vm: AppViewModel) {
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     var stage by remember { mutableStateOf(-1) }
-    var host by remember { mutableStateOf(local?.host ?: "192.168.88.1") }
+    var host by remember { mutableStateOf(local?.host ?: guessRouterAddress(context).takeIf(SetupRules::localIp) ?: "192.168.88.1") }
     var port by remember { mutableStateOf(local?.port?.toString() ?: "443") }
-    var tls by remember { mutableStateOf(true) }
+    val defaultPort=local?.port?.toString() ?: "443"
+    var mode by remember { mutableStateOf(EntryMode.AUTO) }
+    var contact by remember { mutableStateOf<FirstContact?>(null) }
+    var advanced by remember { mutableStateOf(false) }
     var username by remember { mutableStateOf("admin") }
     var password by remember { mutableStateOf("") }
     var plan by remember { mutableStateOf<SetupPreview?>(null) }
@@ -56,6 +62,7 @@ fun AccessGate(vm: AppViewModel) {
         plan = null
         error = ""
         stage = -1
+        contact = null
         page = next
     }
     fun runAction(block: suspend () -> Unit) {
@@ -67,6 +74,7 @@ fun AccessGate(vm: AppViewModel) {
             catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 error = when {
+                    e is IllegalStateException && e.message=="Use the saved secure connection" -> tr("Use the saved secure connection")
                     e is ServerException && e.code == 403 -> tr("No active licence")
                     e is ServerException && e.code == 401 -> tr("Sign in again")
                     e is ServerException || e is RouterException || e is IllegalStateException ||
@@ -144,32 +152,65 @@ fun AccessGate(vm: AppViewModel) {
                 }
             }
             else -> {
-                val draft = RouterConn("", "", host.trim(), port.toIntOrNull() ?: 0, username.trim(), password, tls,
-                    local?.takeIf { tls && it.host == host.trim() && it.port.toString() == port }?.certFingerprint)
+                val draft = RouterConn("", "", host.trim(), port.toIntOrNull() ?: 0, username.trim(), password, true,null)
                 val preview = plan
                 if (preview == null) {
                     Text("Join the router Wi-Fi. Administrator credentials are used only during setup.", color = Ui.Muted)
                     SectionCard {
-                        Field(host, { host = it }, "Router address")
-                        Field(port, { port = it.take(5) }, "Port", KeyboardType.Number)
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("HTTPS", modifier = Modifier.weight(1f))
-                            Switch(tls, { tls = it; port = if (it) "443" else "80" }, enabled = !busy)
-                        }
-                        if (!tls) Text("HTTP exposes the admin password on the local network. Only use an isolated trusted network.", color = Ui.Bad)
-                        Field(username, { username = it }, "Username")
-                        OutlinedTextField(password, { password = it }, singleLine = true, enabled = !busy,
-                            label = { Text("Password") }, modifier = Modifier.fillMaxWidth(),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                            visualTransformation = PasswordVisualTransformation())
-                        Button({
-                            runAction {
-                                val result = setup.preview(draft)
-                                if (host.trim() == draft.host && port.toIntOrNull() == draft.port && username.trim() == draft.username)
-                                    plan = result
+                        val found=contact
+                        if (found==null) {
+                            Text("Automatic setup can create the router certificate.",color=Ui.Primary)
+                            Field(host, { if(!busy) host=normalizeDigits(it) }, "Router address")
+                            Row(verticalAlignment=Alignment.CenterVertically) {
+                                Text("Custom connection",modifier=Modifier.weight(1f))
+                                Switch(advanced,{ advanced=it; mode=EntryMode.AUTO; port=defaultPort },enabled=!busy)
                             }
-                        }, enabled = !busy && draft.port in 1..65535 && draft.username.isNotBlank() && password.isNotEmpty(),
-                            modifier = Modifier.fillMaxWidth()) { Text("Preview without changes") }
+                            if(advanced) {
+                                PickerField(tr("Connection method"),tr(mode.label),EntryMode.entries,{tr(it.label)},{
+                                    if(!busy) { mode=it; port=if(it==EntryMode.AUTO) defaultPort else it.port.toString() }
+                                })
+                                if(mode!=EntryMode.AUTO) Field(port,{if(!busy) port=it.take(5)},"Port",KeyboardType.Number)
+                            }
+                            Button({
+                                runAction {
+                                    val saved=vm.connections.value.firstOrNull { it.host==draft.host && !it.certFingerprint.isNullOrBlank() }
+                                    val target=if(mode==EntryMode.AUTO) saved?.port ?: 443 else draft.port
+                                    contact=FirstSetup.find(draft.host,mode,target,saved?.certFingerprint)
+                                }
+                            },enabled=!busy && draft.port in 1..65535 && session.pendingSetup==null,modifier=Modifier.fillMaxWidth()) {
+                                Text("Detect connection")
+                            }
+                        } else {
+                            Text("${found.host} · ${found.mode.label} · ${found.port}",fontWeight=FontWeight.Bold)
+                            if(found.mode==EntryMode.HTTP) Text("HTTP exposes the admin password on the local network. Only use an isolated trusted network.",color=Ui.Bad)
+                            else {
+                                Text(if(found.mode==EntryMode.SSH) "Check the SSH host key before continuing." else "Verify the router certificate fingerprint.")
+                                Text("SHA-256  "+found.fingerprint,color=Ui.Muted,fontSize=12.sp)
+                            }
+                            if(found.mode==EntryMode.SSH) Text("Creates a local backup and enables HTTPS before the setup preview. This change remains if you cancel.",color=Ui.Warn)
+                            Field(username, { if(!busy) username=it }, "Username")
+                            OutlinedTextField(password,{password=it},singleLine=true,enabled=!busy,
+                                label={ Text("Password") },modifier=Modifier.fillMaxWidth(),
+                                keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Password),
+                                visualTransformation=PasswordVisualTransformation())
+                            Button({
+                                runAction {
+                                    val admin=if(found.mode==EntryMode.SSH) {
+                                        val secured=setup.bootstrap(draft,found)
+                                        contact=FirstContact(secured.host,secured.port,EntryMode.TLS,requireNotNull(secured.certFingerprint))
+                                        secured
+                                    } else found.pinned(draft)
+                                    plan=setup.preview(admin)
+                                }
+                            }, enabled=!busy && draft.username.isNotBlank() && password.isNotEmpty(),modifier=Modifier.fillMaxWidth()) {
+                                Text(when(found.mode) {
+                                    EntryMode.SSH -> "Trust key and prepare HTTPS"
+                                    EntryMode.HTTP -> "I accept local HTTP for setup"
+                                    else -> "Verify and preview"
+                                })
+                            }
+                            TextButton({contact=null;password="";error=""},enabled=!busy) { Text("Change connection") }
+                        }
                     }
                     if (session.pendingSetup != null) {
                         Text("Previous setup needs review before retrying.", color = Ui.Warn)
@@ -191,12 +232,12 @@ fun AccessGate(vm: AppViewModel) {
                         Text(preview.serial, color = Ui.Primary)
                         preview.pin?.let { Text("SHA-256  $it", color = Ui.Muted, fontSize = 11.sp) }
                         Text("A local backup will be created before changes.")
-                        if (!tls) Text("Enable HTTPS with a new router certificate.")
+                        if (contact?.mode==EntryMode.HTTP) Text("Enable HTTPS with a new router certificate.")
                         Text(if (preview.enrolled) "Keep the existing tunnel and create a new app login."
                             else "Create separate users, connect the router and schedule backups.")
                         Button({
                             runAction {
-                                val connection = setup.install(draft, preview) { stage = it }
+                                val connection = setup.install(requireNotNull(contact).pinned(draft), preview) { stage = it }
                                 password = ""
                                 vm.saveConnection(connection)
                                 if (vm.localConn()?.id != connection.id) vm.setActive(connection.id)
@@ -212,5 +253,20 @@ fun AccessGate(vm: AppViewModel) {
         }
         if (busy && stage < 0) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (error.isNotBlank()) Text(error, color = Ui.Bad)
+    }
+}
+private fun guessRouterAddress(context: Context): String {
+    return try {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val net = cm.activeNetwork ?: return ""
+        val caps = cm.getNetworkCapabilities(net)
+        val local = caps != null &&
+            (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+        if (!local) return ""
+        cm.getLinkProperties(net)?.routes
+            ?.firstOrNull { it.isDefaultRoute && it.gateway is java.net.Inet4Address }
+            ?.gateway?.hostAddress.orEmpty()
+    } catch (e: Exception) {
+        ""
     }
 }

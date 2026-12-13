@@ -67,6 +67,15 @@
   .activity-list { max-height:320px; overflow:auto; overflow-wrap:anywhere }
   .activity-list li { padding:6px }
   button.danger { background:#a32233; color:white }
+
+  .stats {display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin:16px 0}
+  .stats div,.record {background:var(--bg);border:1px solid var(--line);padding:14px;border-radius:14px;overflow-wrap:anywhere}
+  .stats strong {display:block;color:var(--accent);font-size:1.65rem}
+  .record {margin-block:10px;line-height:1.9}
+  #accounts .card {border-inline-start:4px solid var(--accent);overflow-wrap:anywhere}
+  #accountSearch {flex:1;min-width:min(230px,100%)}
+  summary {cursor:pointer;font-weight:bold;padding-block:10px}
+  .activity-list {max-height:24rem;overflow:auto}
 </style>
 </head>
 <body>
@@ -115,6 +124,10 @@
           </div>
         </form>
       </div>
+      <div id="overview" class="stats"></div>
+      <div class="row"><input type="search" id="accountSearch" aria-label="بحث في الحسابات" placeholder="الشبكة، الاسم، الهاتف، البريد أو السيريال">
+      <select id="accountState" aria-label="حالة الحساب"><option value="">كل الحالات</option><option>بانتظار التفعيل</option><option>مرخّص</option><option>بلا ترخيص فعّال</option><option>معطّل</option></select>
+      <span id="matches" aria-live="polite"></span></div>
       <div id="accounts"></div>
     </section>
 
@@ -125,9 +138,11 @@
           <tbody id="routerRows"></tbody>
         </table>
       </div>
+      <div id="healthPanel" class="card hidden"></div>
       <div id="backupPanel" class="card hidden">
         <div class="row noprint" style="justify-content:space-between">
           <h2 id="backupTitle"></h2>
+          <p class="muted" id="archivePolicy"></p>
           <button class="ghost" id="backupClose" type="button">إغلاق</button>
         </div>
         <div class="table-wrap noprint">

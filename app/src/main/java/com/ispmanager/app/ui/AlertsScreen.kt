@@ -1,5 +1,6 @@
 package com.ispmanager.app.ui
 
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -45,10 +46,22 @@ fun AlertsScreen(vm: AppViewModel, onOpenSector: (String) -> Unit, onOpenSub: (S
     val security by vm.security.collectAsStateWithLifecycle()
     androidx.compose.runtime.LaunchedEffect(Unit) { vm.loadSecurity() }
     val alertsOn = MonitorPrefs(context).enabled
-    var filter by androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf(0) }
-    val levels = AlertLevel.entries
-    val filtered = events.filter { filter == 0 || alertLevel(it.kind) == levels[filter - 1] }
-
+    val watchReady by vm.dashboardWatchReady.collectAsStateWithLifecycle()
+    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    androidx.compose.runtime.LaunchedEffect(owner) {
+        owner.lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+            while (true) {
+                vm.refreshEvents()
+                kotlinx.coroutines.delay(5000)
+            }
+        }
+    }
+    var confirm by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    if (confirm) androidx.compose.material3.AlertDialog(onDismissRequest = { confirm = false },
+        title = { Text("Clear all local events?") },
+        text = { Text("This also removes events outside the current filters.") },
+        confirmButton = { TextButton(onClick = { vm.clearEvents(); confirm = false }) { Text("Clear", color = Ui.Bad) } },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } })
     val downSectors = sectors.filter { it.isDown }
     val downNums = downSectors.map { it.num }.toSet()
     val subsByUser = subs.associateBy { it.username }
@@ -60,7 +73,8 @@ fun AlertsScreen(vm: AppViewModel, onOpenSector: (String) -> Unit, onOpenSub: (S
         val used = subs.count { it.info.sector == s.num }
         s.max > 0 && used.toFloat() / s.max >= 0.9f
     }
-    val clear = downSectors.isEmpty() && lonelyDishes.isEmpty()
+    val clear = watchReady && (sectors.isNotEmpty() || dishes.isNotEmpty()) &&
+        sectors.all { it.isUp } && dishes.all { it.isUp }
 
     Column(Modifier.fillMaxSize()) {
         if (!embedded) Bar("Alerts", actions = {
@@ -79,6 +93,9 @@ fun AlertsScreen(vm: AppViewModel, onOpenSector: (String) -> Unit, onOpenSub: (S
                 }
             }
 
+            if (!watchReady) Text("Monitoring data unavailable", color = Ui.Muted)
+            else if (sectors.any { !it.isDown && !it.isUp } || dishes.any { !it.isUp && !it.isDown })
+                Text("Some devices have unknown status", color = Ui.Warn)
             if (clear) {
                 Surface(color = Ui.GoodBg, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(14.dp)) {
@@ -108,7 +125,7 @@ fun AlertsScreen(vm: AppViewModel, onOpenSector: (String) -> Unit, onOpenSub: (S
             }
 
             if (lonelyDishes.isNotEmpty()) {
-                Text("Dishes not replying (sector is up)", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                Text("Dishes not replying", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                 lonelyDishes.forEach { d ->
                     val sub = subsByUser[d.user]
                     Surface(
@@ -170,7 +187,7 @@ fun AlertsScreen(vm: AppViewModel, onOpenSector: (String) -> Unit, onOpenSub: (S
 
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Recent events", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, modifier = Modifier.weight(1f))
-                if (events.isNotEmpty()) TextButton(onClick = { vm.clearEvents() }) { Text("Clear") }
+                if (events.isNotEmpty()) TextButton(onClick = { confirm = true }) { Text("Clear") }
             }
             if (events.isEmpty()) {
                 Text(
@@ -179,18 +196,14 @@ fun AlertsScreen(vm: AppViewModel, onOpenSector: (String) -> Unit, onOpenSub: (S
                     fontSize = 13.sp
                 )
             } else {
-                SectionTabs(listOf("All") + levels.map { it.label }, filter) { filter = it }
-                SectionCard {
-                    if (filtered.isEmpty()) Text("No matching events", color = Ui.Muted)
-                    filtered.take(40).forEach { e -> EventRow(e) }
-                }
+                AlertHistory(events)
             }
         }
     }
 }
 
 @Composable
-private fun EventRow(e: AlertEvent) {
+internal fun EventRow(e: AlertEvent) {
     val level = alertLevel(e.kind)
     val color = when (level) {
         AlertLevel.Warning -> Ui.Warn
@@ -201,6 +214,7 @@ private fun EventRow(e: AlertEvent) {
     Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(ago(e.time), color = Ui.Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 2.dp).fillMaxWidth(0.22f))
         Column {
+            Text(java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date(e.time)), color = Ui.Muted, fontSize = 11.sp)
             Text(level.label, color = color, fontSize = 11.sp, fontWeight = FontWeight.Bold)
             Text(eventTitle(e), color = Ui.Text, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
             eventDetail(e).let { d -> if (d.isNotBlank()) Text(d, color = Ui.Muted, fontSize = 12.sp) }

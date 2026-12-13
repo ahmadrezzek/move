@@ -67,5 +67,6 @@ internal fun NetworkHealth(vm: AppViewModel) {
             label = { Text("Custom target") }, modifier = Modifier.fillMaxWidth())
         TextButton({ target = draft.trim(); prefs.edit().putString(key, target).apply() },
             enabled = valid && draft.trim() != target) { Text("Save") }
+        ProbeHistory(vm, conn, target)
     }
 }

@@ -68,3 +68,21 @@ footer.site a { color: var(--muted); }
   nav.nav { order: 3; flex-basis: 100%; }
   .hero h1 { font-size: 24px; }
 }
+
+.mast {padding:clamp(22px,5vw,56px);background:radial-gradient(circle at 90% 0%,#36d5c629,transparent 58%),linear-gradient(130deg,#101d38,#152e53);color:#f6faff;border:0;border-radius:24px}
+.mast strong,.mast a:not(.btn),.mast .muted {color:#a9f6ef}
+.mast h1 {font-size:clamp(1.75rem,4.8vw,3rem);line-height:1.38;max-width:23ch;margin-block:18px}
+.mast p {max-width:59ch}
+.mast .btn {background:#99f6e4;color:#102438;font-weight:700}
+.mast .btn.ghost {background:transparent;color:#fff}
+.toolkit {grid-template-columns:repeat(auto-fit,minmax(min(100%,245px),1fr));margin-bottom:18px}
+.toolkit .card {margin:0;padding:22px}
+.toolkit b {color:var(--accent);font:700 1rem monospace}
+.toolkit h3 {margin:8px 0}
+.toolkit p {margin:0;color:var(--muted)}
+.steps li {padding:6px;max-width:70ch}
+.steps li::marker {color:var(--accent);font-weight:bold}
+.faq details {border-top:1px solid var(--line);padding:14px 0}
+.faq summary {font-weight:650;cursor:pointer}
+.faq details:last-of-type {margin-bottom:14px}
+:focus-visible {outline:3px solid #0d9488;outline-offset:3px}

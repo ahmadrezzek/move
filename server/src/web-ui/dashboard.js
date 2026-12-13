@@ -82,6 +82,27 @@
       td(health(r)),
     )));
 
+    const labels = {
+      ledgerCloud:'Ledger sync', ledgerCorrect:'Payment reversals', routerExpiry:'Scheduled expiry',
+      localDns:'Local DNS', whatsapp:'WhatsApp', pubg:'PUBG', testSpeed:'Speed test exception',
+      testBlock:'Speed test block', family:'Family protection', antiShare:'Hotspot sharing controls',
+      queueOrder:'Queue order', broadband:'Broadband', hotspot:'Hotspot', billing:'Payments',
+      sales:'Sales', network:'Radios and sectors', reports:'Subscriber reports', health:'Health',
+      alerts:'Alerts', vpn:'VPN', backups:'Server backups', free:'Unrestricted speed', dhcp:'DHCP protection'
+    };
+    const names=d.permissions.map(p=>LANG==='ar'?p.label:(labels[p.key]||p.key));
+    $('permissions').replaceChildren();
+    if (d.plan) $('permissions').append(el('details',{},
+      el('summary',{text:d.plan+' · '+names.length+' '+(LANG==='ar'?'ميزة':'features')}),
+      el('p',{text:names.join(LANG==='ar'?'، ':', ')})));
+    $('archivePanel').classList.toggle('hidden', !d.routers.some(r=>r.archives));
+    $('archives').replaceChildren(...d.routers.filter(r=>r.archives).map(r => el('div', {class:'card'},
+      el('strong',{text:r.name}),
+      ...['rsc','backup'].map(kind=>{
+        const b=r.archives.find(x=>x.kind===kind);
+        return el('div',{text:kind.toUpperCase()+' · '+(b ? b.copies+' · '+when(b.latest) : '0')});
+      })
+    )));
     $('activity').replaceChildren(...d.activity.map((a) => el('tr', {},
       td(when(a.at)), td(a.action), td(a.detail),
     )));

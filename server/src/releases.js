@@ -1,3 +1,4 @@
+import { send } from './http.js';
 /**
  * Android app releases: the owner uploads an APK, the server checks it and keeps it as plain data.
  *
@@ -112,12 +113,6 @@ export function parseRange(header, size) {
   }
   if (start >= size || start > end) return { invalid: true };
   return { start, end };
-}
-
-function send(res, status, body, headers = {}) {
-  const payload = JSON.stringify(body);
-  res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), 'Cache-Control': 'no-store', ...headers });
-  res.end(payload);
 }
 
 const publicRow = (r) => ({

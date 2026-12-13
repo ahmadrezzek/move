@@ -44,6 +44,20 @@ class AppPrefs(context: android.content.Context) {
         get() = prefs.getString("wan", "") ?: ""
         set(v) = prefs.edit().putString("wan", v).apply()
 
+    fun portFor(id: String) = prefs.getString("wan.port.$id", wanPort).orEmpty()
+
+    fun savePort(id: String, name: String) = prefs.edit().putString("wan.port.$id", name).apply()
+
+    fun displayFor(id: String) = WanDisplay(
+        WanIcon.entries.firstOrNull { it.name == prefs.getString("wan.icon.$id", null) } ?: WanIcon.DOWN,
+        prefs.getInt("wan.down.$id", 0), prefs.getInt("wan.up.$id", 0)
+    )
+
+    fun saveDisplay(id: String, display: WanDisplay) = prefs.edit()
+        .putString("wan.icon.$id", display.icon.name)
+        .putInt("wan.down.$id", display.down)
+        .putInt("wan.up.$id", display.up).apply()
+
     /** 0 = follow the phone, 1 = light, 2 = dark. */
     var theme: Int
         get() = prefs.getInt("theme", 0)
